@@ -70,12 +70,45 @@ test('non-forced startup keeps fresh provider evidence cached', () => {
   try {
     const results = refreshStaleEvidence({
       store,
-      projection,
+      projection: {
+        ...projection,
+        outcomes: {
+          ...projection.outcomes,
+          domains: [{
+            status: 'fresh', observedAt: '2026-08-21T10:00:00.000Z',
+            signal: { value: 42, observedAt: '2026-08-21T10:00:00.000Z' },
+          }],
+        },
+      },
       force: false,
       now: '2026-08-21T12:00:00.000Z',
       metricRunController: { start() { throw new Error('fresh evidence should not refresh'); } },
     });
     assert.equal(results.every((item) => item.action === 'cached'), true);
+  } finally {
+    store.close();
+  }
+});
+
+test('non-forced startup refreshes when Drank has no qualified rating evidence', () => {
+  const store = new DashboardStore({
+    databasePath: join(mkdtempSync(join(tmpdir(), 'refresh-coordinator-unmeasured-')), 'dashboard.sqlite'),
+  });
+  const calls = [];
+  try {
+    const results = refreshStaleEvidence({
+      store,
+      projection,
+      force: false,
+      now: '2026-08-21T12:00:00.000Z',
+      metricRunController: {
+        start(input) { calls.push(input); return { ...input, runId: 'run_drank', state: 'running' }; },
+      },
+    });
+    assert.deepEqual(calls, [{ family: 'drank', scope: 'portfolio' }]);
+    assert.deepEqual(results.slice(0, 4).map((item) => [item.family, item.action]), [
+      ['drank', 'refresh'], ['psi', 'cached'], ['search', 'cached'], ['seo', 'cached'],
+    ]);
   } finally {
     store.close();
   }
