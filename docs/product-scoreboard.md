@@ -113,7 +113,7 @@ explicit, and incomplete totals contain only known points.
 - Source revisions and limitations remain available beside each recommendation.
 
 AI and agent readiness is cross-category Product, Engineering and Measurement
-evidence, not GEO visibility or a seventh score. The [canonical checklist](product-readiness-checklist.md)
+evidence, not GEO visibility or a seventh score. The [archived detailed checklist](archive/product-readiness-checklist-2026-11-29.md#ai-native-workflows)
 defines applicability and shipped-runtime proof; interface presence or source
 fixtures alone do not establish readiness or change a score.
 

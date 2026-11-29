@@ -152,7 +152,7 @@ export function ScoreboardChecklist() {
           add a score category or change imported ratings. Unassessed products still need coverage.
         </p>
         <div className={styles.checklistResources}>
-          <EvidenceLink href="https://github.com/sass-maker/site-health/blob/main/docs/product-readiness-checklist.md#ai-native-workflows">
+          <EvidenceLink href="https://github.com/sass-maker/site-health/blob/main/docs/archive/product-readiness-checklist-2026-11-29.md#ai-native-workflows">
             Canonical AI-native checklist
           </EvidenceLink>
         </div>
