@@ -203,6 +203,7 @@ test('projection dates are normalized and missing measurements stay explicit', a
   const response = await handleRpcMessage({
     jsonrpc: '2.0', id: 16, method: 'tools/call', params: { name: 'list_domain_outcomes' },
   }, fixtureFetch({ [MCP_ROUTE]: {
+    family: 'domains',
     generatedAt: '2026-02-31T00:00:00.000Z',
     sourceStatus: { state: 'stale', refreshState: 'succeeded', resultCount: 0, observedAt: 'opaque source field' },
     total: 1, offset: 0, limit: 20, nextOffset: null,
@@ -231,6 +232,21 @@ test('invalid tool arguments are bounded and unknown tool names use JSON-RPC inv
   });
   assert.equal(unknown.error.code, -32602);
   assert.equal('result' in unknown, false);
+});
+
+test('MCP rejects mismatched lookup identity, operation family, ratings, and page metadata', async () => {
+  const call = (name, args, payload) => handleRpcMessage({
+    jsonrpc: '2.0', id: 81, method: 'tools/call', params: { name, arguments: args },
+  }, fixtureFetch({ [MCP_ROUTE]: payload }));
+  const mismatchedLookup = await call('get_project_readiness', { project_id: 'alpha' }, {
+    found: false, project: { id: 'beta', name: 'Beta' }, generatedAt: '2026-11-30T00:00:00.000Z',
+  });
+  assert.equal(mismatchedLookup.result.isError, true);
+  const row = { domain: 'alpha.example', status: 'fresh', observedAt: '2026-11-30T00:00:00.000Z', projects: [], signal: { value: 42, observedAt: '2026-11-30T00:00:00.000Z', series: [] } };
+  const base = { family: 'domains', total: 1, offset: 0, limit: 1, nextOffset: null, items: [row], sourceStatus: { state: 'fresh', refreshState: 'succeeded', resultCount: 1 } };
+  assert.equal((await call('list_domain_outcomes', { limit: 1 }, { ...base, family: 'performance' })).result.isError, true);
+  assert.equal((await call('list_domain_outcomes', { limit: 1 }, { ...base, limit: 2 })).result.isError, true);
+  assert.equal((await call('list_domain_outcomes', { limit: 1 }, { ...base, items: [{ ...row, signal: { ...row.signal, value: 101 } }] })).result.isError, true);
 });
 
 test('initialization negotiates only the implemented protocol version', async () => {
@@ -308,25 +324,16 @@ test('stdio waits for output drain before processing the next request', async ()
   assert.deepEqual(Object.fromEntries(['drain', 'close', 'error'].map((event) => [event, output.listenerCount(event)])), baseline);
 });
 
-test('stdio coalesces oversized frame diagnostics while stderr is backpressured', async () => {
+test('stdio silently discards oversized frames and continues', async () => {
   const input = new PassThrough();
-  const diagnostics = [];
-  const callbacks = [];
-  const errors = new Writable({
-    highWaterMark: 1,
-    write(chunk, _encoding, callback) { diagnostics.push(chunk.toString()); callbacks.push(callback); },
-  });
   let stdout = '';
   const output = new PassThrough();
   output.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
-  const served = runStdio({ input, output, error: errors });
+  const served = runStdio({ input, output });
   const ping = JSON.stringify({ jsonrpc: '2.0', id: 29, method: 'ping' });
   input.end(`${'x'.repeat(1024 * 1024 + 1)}\n${ping}\n${'y'.repeat(1024 * 1024 + 1)}\n${ping}\n`);
   await served;
-  assert.equal(diagnostics.length, 1);
   assert.deepEqual(stdout.trim().split('\n').map((line) => JSON.parse(line).id), [29, 29]);
-  for (const callback of callbacks) callback();
-  errors.end();
 });
 
 test('stdio contains delayed stdout EPIPE and removes transport listeners', async () => {
@@ -341,6 +348,26 @@ test('stdio contains delayed stdout EPIPE and removes transport listeners', asyn
   input.end(`${JSON.stringify({ jsonrpc: '2.0', id: 30, method: 'ping' })}\n`);
   await served;
   assert.deepEqual(Object.fromEntries(['close', 'error'].map((event) => [event, output.listenerCount(event)])), baseline);
+});
+
+test('stdio settles on idle stdout close and finish without treating adapter shutdown as stdin failure', async () => {
+  for (const terminal of ['close', 'finish']) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const served = runStdio({ input, output });
+    if (terminal === 'close') output.destroy(); else output.end();
+    await served;
+    assert.equal(input.destroyed, true, terminal);
+  }
+});
+
+test('stdio still propagates a genuine stdin error', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const served = runStdio({ input, output });
+  const failure = new Error('stdin failed');
+  input.destroy(failure);
+  await assert.rejects(served, /stdin failed/u);
 });
 
 test('all versioned MCP reads advertise the compact contract and leave checkpoints untouched', async (t) => {

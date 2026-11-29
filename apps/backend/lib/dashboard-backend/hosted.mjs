@@ -66,6 +66,7 @@ export async function createHostedHandler({ config, distDirectory, keyResolver, 
   const authorize = createAccessAuthorizer(config, { keyResolver });
   const principals = new WeakMap();
   const dashboard = createDashboardHandler({ ...dashboardOptions, ownerToken: undefined, trustLoopback: false,
+    localMcpEnabled: false,
     requestAuthorizer: (request) => principals.get(request), allowedOrigin: config.origin });
   return async (request, response) => {
     response.setHeader('cache-control', 'no-store');

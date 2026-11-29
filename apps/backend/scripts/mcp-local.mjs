@@ -249,6 +249,25 @@ function inputError(message) {
   return Object.assign(new Error(message), { code: 'INVALID_TOOL_ARGUMENTS' });
 }
 
+function requirePageContract(payload, args, label) {
+  const total = payload?.total;
+  const items = payload?.items;
+  if (!Array.isArray(items) || !Number.isSafeInteger(total) || total < 0
+    || payload.offset !== args.offset || payload.limit !== args.limit || items.length > args.limit
+    || items.length > Math.max(0, total - args.offset)) {
+    throw new Error(`${label} response did not match the requested page.`);
+  }
+  const expectedNext = args.offset + items.length < total ? args.offset + items.length : null;
+  if (payload.nextOffset !== expectedNext) throw new Error(`${label} response had invalid pagination.`);
+  return items;
+}
+
+function requireProjectRow(project) {
+  if (!project || typeof project !== 'object' || !PROJECT_ID.test(project.id ?? '') || typeof project.name !== 'string') {
+    throw new Error('Readiness response contained an invalid project row.');
+  }
+}
+
 function objectArgs(args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw inputError('Tool arguments must be an object.');
   return args;
@@ -313,18 +332,27 @@ async function executeTool(name, input, getImpl = directLoopbackGet) {
     const args = validateArgs(name, input);
     if (name === 'list_project_readiness') {
       const payload = await readLocal(name, args, getImpl);
-      if (!Array.isArray(payload?.items)) throw new Error('Readiness response did not contain bounded project results.');
+      const items = requirePageContract(payload, args, 'Readiness');
+      items.forEach(requireProjectRow);
+      if (args.query && items.some((project) => !`${project.id} ${project.name}`.toLocaleLowerCase().includes(args.query.toLocaleLowerCase()))) {
+        throw new Error('Readiness response did not match the requested query.');
+      }
       return toolReply({
         generatedAt: timestamp(payload.generatedAt),
         total: finiteNumber(payload.total), offset: finiteNumber(payload.offset), limit: finiteNumber(payload.limit),
-        nextOffset: finiteNumber(payload.nextOffset), items: payload.items.map(projectSummary),
+        nextOffset: finiteNumber(payload.nextOffset), items: items.map(projectSummary),
       });
     }
     if (name === 'get_project_readiness') {
       const payload = await readLocal(name, args, getImpl);
       const project = payload?.project;
       if (!payload || typeof payload.found !== 'boolean') throw new Error('Readiness response did not contain a project result.');
-      if (!project) return toolReply({ found: false, project_id: args.project_id, generatedAt: timestamp(payload.generatedAt) });
+      if (!payload.found) {
+        if (project != null) throw new Error('Readiness response had inconsistent lookup fields.');
+        return toolReply({ found: false, project_id: args.project_id, generatedAt: timestamp(payload.generatedAt) });
+      }
+      requireProjectRow(project);
+      if (project.id !== args.project_id) throw new Error('Readiness response did not match the requested project.');
       return toolReply({
         found: true,
         generatedAt: timestamp(payload.generatedAt),
@@ -333,15 +361,26 @@ async function executeTool(name, input, getImpl = directLoopbackGet) {
     }
     if (name === 'list_project_collections') {
       const payload = await readLocal(name, args, getImpl);
-      if (!Array.isArray(payload?.items)) throw new Error('Project collection response did not contain bounded results.');
+      const items = requirePageContract(payload, args, 'Project collection');
+      if (items.some((collection) => !collection || typeof collection.id !== 'string' || typeof collection.name !== 'string'
+        || !Array.isArray(collection.projectIds) || (args.project_id && !collection.projectIds.includes(args.project_id)))) {
+        throw new Error('Project collection response contained invalid rows.');
+      }
       return toolReply({
         total: finiteNumber(payload.total), offset: finiteNumber(payload.offset), limit: finiteNumber(payload.limit),
-        nextOffset: finiteNumber(payload.nextOffset), items: payload.items.map(collectionSummary),
+        nextOffset: finiteNumber(payload.nextOffset), items: items.map(collectionSummary),
       });
     }
     const payload = await readLocal(name, args, getImpl);
-    if (!Array.isArray(payload?.items)) throw new Error('Domain outcome response did not contain bounded results.');
-    const rows = payload.items.map(domainOutcomeSummary);
+    const items = requirePageContract(payload, args, 'Domain outcome');
+    if (payload.family !== 'domains' || items.some((row) => typeof row?.domain !== 'string'
+      || (args.domain && row.domain.toLocaleLowerCase() !== args.domain.toLocaleLowerCase())
+      || (args.project_id && !row.projects?.some((project) => (project.id ?? project.projectId) === args.project_id))
+      || (row.signal?.value != null && (typeof row.signal.value !== 'number' || !Number.isFinite(row.signal.value) || row.signal.value < 0 || row.signal.value > 100))
+      || (row.status === 'fresh' && (typeof row.signal?.value !== 'number' || !timestamp(row.signal.observedAt))))) {
+      throw new Error('Domain outcome response contained invalid rows.');
+    }
+    const rows = items.map(domainOutcomeSummary);
     return toolReply({
       family: 'domains',
       sourceStatus: {
@@ -413,6 +452,7 @@ async function writeLine(output, value, isOpen = () => true) {
     const cleanup = () => {
       output.removeListener('drain', onDrain);
       output.removeListener('close', onClose);
+      output.removeListener('finish', onClose);
       output.removeListener('error', onError);
       if (errorTimer) clearImmediate(errorTimer);
     };
@@ -436,6 +476,7 @@ async function writeLine(output, value, isOpen = () => true) {
       complete();
     };
     output.once('close', onClose);
+    output.once('finish', onClose);
     output.once('error', onError);
     try {
       const accepted = output.write(`${JSON.stringify(value)}\n`, onWrite);
@@ -449,23 +490,17 @@ async function writeLine(output, value, isOpen = () => true) {
   });
 }
 
-export async function runStdio({ input = process.stdin, output = process.stdout, error = process.stderr, rpc = handleRpcMessage } = {}) {
+export async function runStdio({ input = process.stdin, output = process.stdout, rpc = handleRpcMessage } = {}) {
   let pending = Buffer.alloc(0);
   let discarding = false;
   let outputOpen = !output.destroyed && output.writable !== false;
-  let reportedOversize = false;
   const stopOnOutputFailure = () => {
     outputOpen = false;
     if (!input.destroyed && typeof input.destroy === 'function') input.destroy();
   };
-  const reportOversize = () => {
-    if (reportedOversize) return;
-    reportedOversize = true;
-    if (error.destroyed || error.writable === false) return;
-    try { error.write('Site Health MCP discarded oversized stdio requests.\n'); } catch { /* diagnostics are best effort */ }
-  };
   output.on('error', stopOnOutputFailure);
   output.once('close', stopOnOutputFailure);
+  output.once('finish', stopOnOutputFailure);
   try {
     for await (const sourceChunk of input) {
       let chunk = sourceChunk;
@@ -481,9 +516,7 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
       while (newline !== -1) {
         const line = frame.subarray(start, newline);
         start = newline + 1;
-        if (line.length > REQUEST_LINE_BYTES_MAX) {
-          reportOversize();
-        } else if (line.length > 0) {
+        if (line.length <= REQUEST_LINE_BYTES_MAX && line.length > 0) {
           let response;
           try {
             response = await rpc(JSON.parse(line.toString('utf8')));
@@ -498,12 +531,14 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
       if (pending.length > REQUEST_LINE_BYTES_MAX) {
         pending = Buffer.alloc(0);
         discarding = true;
-        reportOversize();
       }
     }
+  } catch (error) {
+    if (outputOpen) throw error;
   } finally {
     output.removeListener('error', stopOnOutputFailure);
     output.removeListener('close', stopOnOutputFailure);
+    output.removeListener('finish', stopOnOutputFailure);
   }
 }
 

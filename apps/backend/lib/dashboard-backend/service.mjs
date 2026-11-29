@@ -23,7 +23,7 @@ import { createAppStoreRoutes } from '../app-store/routes.mjs';
 import { createBrandEvidenceRoutes } from '../brand-evidence/routes.mjs';
 
 import { buildReadinessProjection, readinessObservations, saveReadiness } from './readiness.mjs';
-import { qualifyObservation } from './measurement-contract.mjs';
+import { selectDomainRatingSamples } from './measurement-contract.mjs';
 import { readUiLibraryCoverage, uiLibraryCoverage } from './ui-library-coverage.mjs';
 import { readUiPages } from './ui-library-pages.mjs';
 
@@ -264,6 +264,7 @@ export function createDashboardHandler({
   projectCollectionsProvider = () => [],
   clarityRegistryProvider = loadClarityRegistry,
   readinessObservationProvider = () => [],
+  localMcpEnabled = true,
   appStoreStore = null,
   brandEvidenceStore = null,
   brandEvidenceEnv = process.env,
@@ -332,10 +333,11 @@ export function createDashboardHandler({
     const currentEvidence = readinessObservations(projections.projects, cachedDashboardProjection(projections), clarity);
     return buildReadinessProjection({ ...projections, uiCoverage: readUiLibraryCoverage(), coverageProvider: uiLibraryCoverage, generatedAt: now(), observations: [...currentEvidence, ...readinessObservationProvider(projections.projects)] });
   };
-  const handleLocalMcpRead = (url, request, response, verifiedPrincipal) => {
+  const handleLocalMcpRead = (url, request, response) => {
+    if (!localMcpEnabled) return json(response, 404, { error: 'route not found' });
     // This route is kept inside the pre-projection metric-run dispatch. Older
     // backends return 404 here before their ordinary reads can write checkpoints.
-    if (!verifiedPrincipal && !loopbackHostAllowed(request)) return json(response, 403, { error: 'owner authentication required' });
+    if (!loopbackHostAllowed(request)) return json(response, 403, { error: 'Unknown dashboard host' });
     if (store.supportsNonPersistingProjections !== true) return json(response, 503, { error: 'non-persisting projection reads are unavailable' });
     const args = localMcpArgs(url);
     const at = now();
@@ -370,10 +372,7 @@ export function createDashboardHandler({
           : sourceSignal && sourceSignal.value !== null && sourceSignal.value !== undefined
             ? [{ observedAt: sourceSignal.observedAt, value: sourceSignal.value }]
             : [];
-        const samples = rawSamples.map((sample) => qualifyObservation({
-          source: 'domains', unit: 'DR /100', value: sample?.value, observedAt: sample?.observedAt,
-        }, at)).filter((sample) => ['current', 'stale'].includes(sample.measurement.state))
-          .sort((left, right) => Date.parse(left.observedAt) - Date.parse(right.observedAt));
+        const samples = selectDomainRatingSamples(rawSamples, at);
         const latest = samples.at(-1) ?? null;
         if (!latest) {
           const notMeasured = row?.status === 'not-measured' && rawSamples.length === 0;
@@ -390,7 +389,7 @@ export function createDashboardHandler({
             }),
           };
         }
-        const status = latest.measurement.state === 'current' ? 'fresh' : 'stale';
+        const status = latest.state === 'current' ? 'fresh' : 'stale';
         const observation = latest.observedAt;
         return {
           measured: true,
@@ -417,7 +416,8 @@ export function createDashboardHandler({
         .sort((left, right) => left.sortAt - right.sortAt)
         .map((entry) => entry.row);
       const page = localMcpPage(visibleRows, args);
-      const abandoned = isAbandonedRefreshReceipt(receipt, at);
+      const abandoned = isAbandonedRefreshReceipt(receipt, at)
+        || (receipt?.state === 'failed' && receipt?.failure?.code === ABANDONED_RUN_FAILURE.code);
       data = {
         family: 'domains', generatedAt: at,
         sourceStatus: {
@@ -449,7 +449,7 @@ export function createDashboardHandler({
       return json(response, 405, { error: 'method not allowed' });
     }
     if (method === 'GET' && metricRunMatch) {
-      if (decodeURIComponent(metricRunMatch[1]) === LOCAL_MCP_ROUTE_ID) return handleLocalMcpRead(url, request, response, verifiedPrincipal);
+      if (decodeURIComponent(metricRunMatch[1]) === LOCAL_MCP_ROUTE_ID) return handleLocalMcpRead(url, request, response);
       const run = resolvedMetricRunController.get(decodeURIComponent(metricRunMatch[1]));
       if (run && run.state !== 'running' && !completedMetricRuns.has(run.runId)) {
         completedMetricRuns.add(run.runId);

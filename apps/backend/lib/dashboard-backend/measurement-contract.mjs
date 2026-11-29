@@ -30,11 +30,27 @@ export function qualifyObservation(row, now = new Date().toISOString()) {
   const reason = state === 'invalid' ? 'Invalid value, missing/invalid observation date, or future timestamp; excluded from current measurement.'
     : state === 'stale' ? `Past the ${policy.cadence} evidence limit; historical reading only.`
     : state === 'retained' ? 'Latest refresh unavailable; historical evidence only.' : null;
+  const observedMs = Date.parse(row.observedAt ?? '');
+  const freshUntilMs = numeric && Number.isFinite(observedMs) ? observedMs + policy.maximumAgeMs : Number.NaN;
+  const freshUntil = Number.isFinite(freshUntilMs) && Number.isFinite(new Date(freshUntilMs).getTime())
+    ? new Date(freshUntilMs).toISOString() : null;
   return { ...row, value: invalidValue ? null : row.value ?? null,
     qualification: ['current', 'exempt'].includes(state) ? row.qualification : 'unknown',
     measurement: { state, cadence: policy.cadence, maximumAgeDays: policy.maximumAgeMs / DAY,
-      freshUntil: numeric && Number.isFinite(Date.parse(row.observedAt ?? '')) ? new Date(Date.parse(row.observedAt) + policy.maximumAgeMs).toISOString() : null },
+      freshUntil },
     gap: [reason, row.gap].filter(Boolean).join(' ') };
+}
+
+export function selectDomainRatingSamples(samples = [], now = new Date().toISOString()) {
+  return samples.map((sample) => {
+    const observedMs = Date.parse(sample?.observedAt ?? '');
+    const observedAt = Number.isFinite(observedMs) && Number.isFinite(new Date(observedMs).getTime())
+      ? new Date(observedMs).toISOString() : null;
+    if (!observedAt) return null;
+    const qualified = qualifyObservation({ source: 'domains', unit: 'DR /100', value: sample?.value, observedAt }, now);
+    if (!['current', 'stale'].includes(qualified.measurement.state) || qualified.value === null) return null;
+    return { observedAt, value: qualified.value, state: qualified.measurement.state };
+  }).filter(Boolean).sort((left, right) => Date.parse(left.observedAt) - Date.parse(right.observedAt));
 }
 
 export function measurementCoverage(observations) {

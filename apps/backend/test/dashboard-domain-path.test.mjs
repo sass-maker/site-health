@@ -68,7 +68,20 @@ async function invokeLocalMcp(handler, query) {
     },
     end(body) { this.body = body; },
   };
-  const url = `/v1/metric-runs/site-health-local-mcp-v1?${new URLSearchParams({ tool: 'list_domain_outcomes', limit: '20', offset: '0', ...query })}`;
+  const tool = query.tool ?? 'list_domain_outcomes';
+  const defaults = tool === 'get_project_readiness' ? {} : { limit: '20', offset: '0' };
+  const url = `/v1/metric-runs/site-health-local-mcp-v1?${new URLSearchParams({ tool, ...defaults, ...query })}`;
+  await handler({ url, method: 'GET', headers: { host: '127.0.0.1:4187' }, socket: { remoteAddress: '127.0.0.1' } }, response);
+  return response;
+}
+
+async function invokeRoute(handler, url) {
+  const response = {
+    headers: {},
+    setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
+    writeHead(status, headers) { this.status = status; Object.assign(this.headers, Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]))); },
+    end(body) { this.body = body; },
+  };
   await handler({ url, method: 'GET', headers: { host: '127.0.0.1:4187' }, socket: { remoteAddress: '127.0.0.1' } }, response);
   return response;
 }
@@ -251,4 +264,47 @@ test('real versioned MCP handler validates rating, future clock, weekly age, and
   assert.equal(abandoned.sourceStatus.refreshFailureCode, 'REFRESH_ABANDONED');
   assert.equal(store.getMetadata(refreshMetadataKey('drank')).value.state, 'running');
   assert.equal(store.database.prepare('SELECT COUNT(*) AS count FROM projection_checkpoints').get().count, 0);
+  store.setMetadata(refreshMetadataKey('drank'), {
+    state: 'failed', lastAttemptAt: new Date(nowMs - 11 * 60 * 60_000).toISOString(),
+    lastSuccessAt: null, finishedAt: input.now, failure: { code: 'REFRESH_ABANDONED', message: 'private' },
+  }, { now: input.now });
+  const reconciled = await observed([{ ts: nowMs, dr: 24 }]);
+  assert.equal(reconciled.sourceStatus.refreshState, 'failed');
+  assert.equal(reconciled.sourceStatus.refreshFailureCode, 'REFRESH_ABANDONED');
+  assert.equal(JSON.stringify(reconciled).includes('private'), false);
+});
+
+test('domain outcomes and readiness share the latest valid sample before history caps', async (t) => {
+  const { root, input } = fixture(t);
+  const nowMs = Date.parse(input.now);
+  const history = [{ ts: nowMs - 86_400_000, dr: 42 }, ...Array.from({ length: 61 }, (_, index) => ({ ts: nowMs - 60_000 + index * 1000, dr: 101 }))];
+  writeLegacy(root, { 'alpha.example': { history } });
+  const store = new DashboardStore({ databasePath: ':memory:', projects: [
+    { id: 'alpha', name: 'Alpha', lifecycle: { status: 'active' }, priority: 'P1', priorityApplicable: true, domains: ['alpha.example'] },
+  ] });
+  t.after(() => store.close());
+  const handler = localMcpHandler(input, store);
+  const domains = JSON.parse((await invokeLocalMcp(handler, { domain: 'alpha.example' })).body);
+  const readiness = JSON.parse((await invokeRoute(handler, '/v1/readiness')).body);
+  assert.equal(domains.items[0].signal.value, 42);
+  const domainEvidence = readiness.projects.find((project) => project.id === 'alpha').evidence.find((row) => row.source === 'domains' && row.label.includes('alpha.example'));
+  assert.equal(domainEvidence.value, 42);
+  assert.equal(domainEvidence.measurement.state, 'current');
+});
+
+test('extreme future timestamps cannot abort domain or readiness reads', async (t) => {
+  const { root, input } = fixture(t);
+  const nowMs = Date.parse(input.now);
+  writeLegacy(root, { 'alpha.example': { history: [
+    { ts: nowMs - 60_000, dr: 42 }, { ts: 8_640_000_000_000_000, dr: 77 },
+  ] } });
+  const store = new DashboardStore({ databasePath: ':memory:', projects: [
+    { id: 'alpha', name: 'Alpha', lifecycle: { status: 'active' }, priority: 'P1', priorityApplicable: true, domains: ['alpha.example'] },
+  ] });
+  t.after(() => store.close());
+  const handler = localMcpHandler(input, store);
+  const domains = JSON.parse((await invokeLocalMcp(handler, { domain: 'alpha.example' })).body);
+  const readiness = JSON.parse((await invokeRoute(handler, '/v1/readiness')).body);
+  assert.equal(domains.items[0].signal.value, 42);
+  assert.equal(readiness.projects.find((project) => project.id === 'alpha').evidence.find((row) => row.source === 'domains').value, 42);
 });

@@ -1,6 +1,6 @@
 import { PERFORMANCE_TARGET } from './dashboard-backend/performance-policy.mjs';
 import { psiArtifactContexts } from './dashboard-backend/psi-artifact-context.mjs';
-import { observationFreshness, CLOCK_TOLERANCE_MS } from './dashboard-backend/measurement-contract.mjs';
+import { observationFreshness, CLOCK_TOLERANCE_MS, selectDomainRatingSamples } from './dashboard-backend/measurement-contract.mjs';
 import { coverageTargets, readIndexCoverage, summarizeIndexCoverage } from './search-index-coverage.mjs';
 import { indexFollowupSummary } from './search-index-followups.mjs';
 import { execFileSync } from 'node:child_process';
@@ -98,13 +98,16 @@ function drankProjection(fleetRoot, catalog, home, now) {
     const nativeRecord = candidateNative?.history?.length > 0 ? candidateNative : null;
     const legacyRecord = legacyRecords.get(domain) ?? null;
     const record = nativeRecord ?? legacyRecord ?? {};
-    const history = [...(record.history ?? [])]
+    const rawHistory = [...(record.history ?? [])]
       .filter((item) => numeric(item.ts) !== null
         && Number.isFinite(new Date(Number(item.ts)).getTime())
         && numeric(item.dr) !== null)
       .sort((left, right) => Number(left.ts) - Number(right.ts));
+    const history = selectDomainRatingSamples(rawHistory.map((item) => ({
+      observedAt: new Date(Number(item.ts)).toISOString(), value: numeric(item.dr),
+    })), now);
     const latest = history.at(-1);
-    const observedAt = latest ? new Date(Number(latest.ts)).toISOString() : legacyPayload.lastUpdated ?? null;
+    const observedAt = latest?.observedAt ?? legacyPayload.lastUpdated ?? null;
     return {
       domain,
       provider: nativeRecord ? 'Ahrefs' : legacyRecord ? 'Drank archive' : null,
@@ -113,16 +116,13 @@ function drankProjection(fleetRoot, catalog, home, now) {
         .filter((project) => (project.domains ?? []).some((item) =>
           registrableDomain(normalizedDomain(item)) === domain))
         .map((project) => ({ projectId: project.id, name: project.name ?? project.id })),
-      status: latest ? observedState(observedAt, now, 14 * DAY_MS) : 'not-measured',
+      status: latest ? observedState(observedAt, now, 14 * DAY_MS) : rawHistory.length ? 'invalid' : 'not-measured',
       observedAt,
       signal: signal(
         'Domain rating',
-        latest?.dr,
+        latest?.value,
         observedAt,
-        history.slice(-60).map((item) => ({
-          observedAt: new Date(Number(item.ts)).toISOString(),
-          value: Number(item.dr),
-        })),
+        history.slice(-60).map(({ observedAt: sampleAt, value }) => ({ observedAt: sampleAt, value })),
       ),
     };
   }).sort((left, right) => left.domain.localeCompare(right.domain));
