@@ -149,6 +149,10 @@
       "disposition": "active",
       "reason": "Retained PersonalSyncKit and compatibility backend still serve independent apps. CI/security maintenance remains applicable; no Hub product roadmap."
     },
+    "reader": {
+      "disposition": "ignored",
+      "reason": "Owner retired Reader from active Fleet work on 2026-11-29 in favour of swe-interview-prep. No further releases."
+    },
     "ios-landings": {
       "disposition": "active",
       "reason": "Retained landing factory runs inside UI Library; verify its operational CI without an independent product roadmap."

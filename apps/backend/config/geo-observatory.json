@@ -219,22 +219,6 @@
       ]
     },
     {
-      "id": "reader",
-      "origin": "https://read.significanthobbies.com",
-      "queries": [
-        {
-          "qid": "reader-brand",
-          "kind": "brand",
-          "q": "read.significanthobbies.com"
-        },
-        {
-          "qid": "reader-category",
-          "kind": "category",
-          "q": "capture annotate revisit discuss saved reading"
-        }
-      ]
-    },
-    {
       "id": "swe-interview-prep",
       "origin": "https://learn.significanthobbies.com",
       "queries": [

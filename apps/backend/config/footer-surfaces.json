@@ -99,14 +99,6 @@
       ]
     },
     {
-      "id": "reader",
-      "kind": "visual",
-      "state": "required",
-      "files": [
-        "reader/landing-astro/src/content/reader.json"
-      ]
-    },
-    {
       "id": "swe-interview-prep",
       "kind": "visual",
       "state": "required",
