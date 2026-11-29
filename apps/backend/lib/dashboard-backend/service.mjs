@@ -116,8 +116,14 @@ function localMcpDomain(row, projectId) {
 }
 
 function localMcpPage(items, { limit, offset }, project = (item) => item) {
-  const selected = items.slice(offset, offset + limit).map(project);
-  return { total: items.length, offset, limit, nextOffset: offset + selected.length < items.length ? offset + selected.length : null, items: selected };
+  const accessibleTotal = Math.min(items.length, LOCAL_MCP_OFFSET_MAX + 1);
+  const selected = items.slice(offset, Math.min(offset + limit, accessibleTotal)).map(project);
+  return {
+    total: items.length, offset, limit,
+    nextOffset: offset + selected.length < accessibleTotal ? offset + selected.length : null,
+    truncated: items.length > accessibleTotal,
+    items: selected,
+  };
 }
 
 function localMcpArgs(url) {
@@ -311,19 +317,19 @@ export function createDashboardHandler({
       if (run.state !== 'running') projectionCache = null;
     },
   });
-  const readCurrentProjections = ({ persistCheckpoint = true } = {}) => {
+  const readCurrentProjections = ({ persistCheckpoint = true, now: projectionNow = now() } = {}) => {
     try {
       store.projects = projectsProvider();
       if (!persistCheckpoint && store.supportsNonPersistingProjections !== true) {
         throw Object.assign(new Error('Non-persisting dashboard projection reads are unavailable.'), { statusCode: 503 });
       }
-      return projectionFor(store, { persistCheckpoint });
+      return projectionFor(store, { persistCheckpoint, now: projectionNow });
     } catch (error) {
       projectionState = 'unavailable';
       throw error;
     }
   };
-  const rebuildDashboardProjection = (projections = readCurrentProjections()) => {
+  const rebuildDashboardProjection = (projections = readCurrentProjections(), observedAt = projections.generatedAt ?? now()) => {
     try {
       const aiVisibility = buildAiVisibilityProjection(
         projections,
@@ -332,7 +338,7 @@ export function createDashboardHandler({
       );
       const payload = projectionProvider({
         aiVisibilityProjects: aiVisibility.aiVisibility.projects,
-        now: now(),
+        now: observedAt,
       });
       projectionCache = { payload };
       projectionState = 'available';
@@ -342,22 +348,22 @@ export function createDashboardHandler({
       throw error;
     }
   };
-  const cachedDashboardProjection = (projections) => {
+  const cachedDashboardProjection = (projections, observedAt = projections.generatedAt ?? now()) => {
     // Evidence is file/provider-backed and may be updated by sibling collectors.
     // Rebuild on every owner read so a completed run is visible even when no client
     // happened to poll its run receipt to completion.
-    return rebuildDashboardProjection(projections);
+    return rebuildDashboardProjection(projections, observedAt);
   };
-  const readinessPayload = (projections) => {
+  const readinessPayload = (projections, observedAt = projections.generatedAt ?? now()) => {
     let clarity = {};
     try {
       const registry = clarityRegistryProvider();
       clarity = Object.fromEntries(projections.projects.map((project) => [project.id, readClarityProjection(store, project.id, registry)]));
     } catch { /* Missing Clarity configuration must not hide independent evidence. */ }
-    const currentEvidence = readinessObservations(projections.projects, cachedDashboardProjection(projections), clarity);
-    return buildReadinessProjection({ ...projections, uiCoverage: readUiLibraryCoverage(), coverageProvider: uiLibraryCoverage, generatedAt: now(), observations: [...currentEvidence, ...readinessObservationProvider(projections.projects)] });
+    const currentEvidence = readinessObservations(projections.projects, cachedDashboardProjection(projections, observedAt), clarity);
+    return buildReadinessProjection({ ...projections, uiCoverage: readUiLibraryCoverage(), coverageProvider: uiLibraryCoverage, generatedAt: observedAt, observations: [...currentEvidence, ...readinessObservationProvider(projections.projects)] });
   };
-  const handleLocalMcpRead = (url, request, response) => {
+  const handleLocalMcpReadInternal = (url, request, response) => {
     if (!localMcpEnabled) return json(response, 404, { error: 'route not found' });
     // This route is kept inside the pre-projection metric-run dispatch. Older
     // backends return 404 here before their ordinary reads can write checkpoints.
@@ -367,8 +373,8 @@ export function createDashboardHandler({
     const at = now();
     let data;
     if (args.tool === 'list_project_readiness' || args.tool === 'get_project_readiness') {
-      const projections = readCurrentProjections({ persistCheckpoint: false });
-      const full = readinessPayload(projections);
+      const projections = readCurrentProjections({ persistCheckpoint: false, now: at });
+      const full = readinessPayload(projections, at);
       if (args.tool === 'get_project_readiness') {
         const project = full.projects.find((item) => item.id === args.projectId) ?? null;
         data = { generatedAt: full.generatedAt, found: Boolean(project), project: project ? localMcpProject(project) : null };
@@ -383,8 +389,8 @@ export function createDashboardHandler({
       const filtered = projectCollectionsProvider().filter((collection) => !args.projectId || collection?.projectIds?.includes(args.projectId));
       data = localMcpPage(filtered, args, (collection) => localMcpCollection(collection, args.projectId));
     } else {
-      const projections = readCurrentProjections({ persistCheckpoint: false });
-      const projection = cachedDashboardProjection(projections);
+      const projections = readCurrentProjections({ persistCheckpoint: false, now: at });
+      const projection = cachedDashboardProjection(projections, at);
       const receipt = readRefreshReceipt(store, 'drank');
       const outcome = outcomeProjection(projection, 'domains', { receipt, now: at });
       const normalizedDomain = args.domain?.trim().toLocaleLowerCase();
@@ -461,6 +467,16 @@ export function createDashboardHandler({
     response.setHeader('x-site-health-local-mcp-contract', 'site-health.local-mcp.v1');
     response.setHeader('x-site-health-projection-persistence', 'disabled');
     return json(response, 200, data);
+  };
+  const handleLocalMcpRead = (url, request, response) => {
+    try { return handleLocalMcpReadInternal(url, request, response); }
+    catch (error) {
+      const status = error?.statusCode === 400 ? 400 : error?.statusCode === 503 ? 503 : 500;
+      const message = status === 400 ? error.message
+        : status === 503 ? 'non-persisting projection reads are unavailable'
+          : 'Local Site Health MCP read failed.';
+      return json(response, status, { error: message });
+    }
   };
   if (prewarmProjection) {
     try { rebuildDashboardProjection(); }

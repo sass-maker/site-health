@@ -41,11 +41,24 @@ export function qualifyObservation(row, now = new Date().toISOString()) {
     gap: [reason, row.gap].filter(Boolean).join(' ') };
 }
 
+function canonicalTimestamp(value) {
+  if (typeof value !== 'string') return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2}))$/u.exec(value);
+  if (!match) return null;
+  const [, year, month, day, hour, minute, second, offsetHour = '00', offsetMinute = '00'] = match;
+  const calendar = new Date(0);
+  calendar.setUTCFullYear(Number(year), Number(month) - 1, Number(day));
+  calendar.setUTCHours(0, 0, 0, 0);
+  if (calendar.getUTCFullYear() !== Number(year) || calendar.getUTCMonth() !== Number(month) - 1
+    || calendar.getUTCDate() !== Number(day) || Number(hour) > 23 || Number(minute) > 59
+    || Number(second) > 59 || Number(offsetHour) > 23 || Number(offsetMinute) > 59) return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && Number.isFinite(new Date(time).getTime()) ? new Date(time).toISOString() : null;
+}
+
 export function selectDomainRatingSamples(samples = [], now = new Date().toISOString()) {
   return samples.map((sample) => {
-    const observedMs = Date.parse(sample?.observedAt ?? '');
-    const observedAt = Number.isFinite(observedMs) && Number.isFinite(new Date(observedMs).getTime())
-      ? new Date(observedMs).toISOString() : null;
+    const observedAt = canonicalTimestamp(sample?.observedAt);
     if (!observedAt) return null;
     const qualified = qualifyObservation({ source: 'domains', unit: 'DR /100', value: sample?.value, observedAt }, now);
     if (!['current', 'stale'].includes(qualified.measurement.state) || qualified.value === null) return null;

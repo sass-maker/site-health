@@ -156,6 +156,15 @@ test('future-only native history falls back to a valid archive reading', (t) => 
   assert.equal(alpha.provenance, 'legacy');
 });
 
+test('qualified native history wins before malformed archive fallback is examined', (t) => {
+  const { root, input } = fixture(t);
+  writeLegacy(root, { 'alpha.example': { history: [null] } });
+  writeNative(root, { 'alpha.example': { history: [{ ts: Date.parse(input.now) - 60_000, dr: 42 }] } });
+  const alpha = buildDashboardProjection(input).outcomes.domains.find((row) => row.domain === 'alpha.example');
+  assert.equal(alpha.signal.value, 42);
+  assert.equal(alpha.provider, 'Ahrefs');
+});
+
 test('malformed native JSON falls back to read-only archive data without changing it', (t) => {
   const { root, input } = fixture(t);
   writeLegacy(root, {
@@ -283,6 +292,25 @@ test('real versioned MCP handler validates rating, future clock, weekly age, and
   assert.equal(reconciled.sourceStatus.refreshState, 'failed');
   assert.equal(reconciled.sourceStatus.refreshFailureCode, 'REFRESH_ABANDONED');
   assert.equal(JSON.stringify(reconciled).includes('private'), false);
+});
+
+test('versioned domain read captures one response clock for projection and qualification', async (t) => {
+  const { root, input } = fixture(t);
+  const clock = Date.parse(input.now);
+  writeLegacy(root, { 'alpha.example': { history: [{ ts: clock - 60_000, dr: 42 }] } });
+  writeNative(root, { 'alpha.example': { history: [{ ts: clock + 5 * 60_000 + 500, dr: 77 }] } });
+  let calls = 0;
+  const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
+  t.after(() => store.close());
+  const response = await invokeLocalMcp(localMcpHandler(input, store, () => {
+    calls += 1;
+    return new Date(clock + (calls - 1) * 1000).toISOString();
+  }), { tool: 'list_domain_outcomes', domain: 'alpha.example' });
+  assert.equal(response.status, 200);
+  assert.equal(calls, 1);
+  const payload = JSON.parse(response.body);
+  assert.equal(payload.generatedAt, new Date(input.now).toISOString());
+  assert.equal(payload.items[0].signal.value, 42);
 });
 
 test('domain outcomes and readiness share the latest valid sample before history caps', async (t) => {

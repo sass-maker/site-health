@@ -10,6 +10,8 @@ const RESPONSE_BYTES_MAX = 2 * 1024 * 1024;
 const REQUEST_LINE_BYTES_MAX = 1024 * 1024;
 const DOMAIN_FRESHNESS_MS = 7 * 24 * 60 * 60 * 1000;
 const CLOCK_TOLERANCE_MS = 5 * 60 * 1000;
+const MAX_IN_FLIGHT_REQUESTS = 32;
+const MAX_QUEUED_RESPONSES = 64;
 const PROJECT_ID = /^[a-z0-9][a-z0-9-]{0,79}$/u;
 const PROTOCOL_VERSION = '2025-06-18';
 
@@ -275,12 +277,15 @@ function inputError(message) {
 function requirePageContract(payload, args, label) {
   const total = payload?.total;
   const items = payload?.items;
+  const accessibleTotal = Number.isSafeInteger(total) && total >= 0 ? Math.min(total, OFFSET_MAX + 1) : 0;
   if (!Array.isArray(items) || !Number.isSafeInteger(total) || total < 0
     || payload.offset !== args.offset || payload.limit !== args.limit
-    || items.length !== Math.min(args.limit, Math.max(0, total - args.offset))) {
+    || items.length !== Math.min(args.limit, Math.max(0, accessibleTotal - args.offset))
+    || (payload.truncated !== undefined && typeof payload.truncated !== 'boolean')
+    || (payload.truncated === true) !== (total > OFFSET_MAX + 1)) {
     throw new Error(`${label} response did not match the requested page.`);
   }
-  const expectedNext = args.offset + items.length < total ? args.offset + items.length : null;
+  const expectedNext = args.offset + items.length < accessibleTotal ? args.offset + items.length : null;
   if (payload.nextOffset !== expectedNext) throw new Error(`${label} response had invalid pagination.`);
   return items;
 }
@@ -428,7 +433,7 @@ async function executeTool(name, input, getImpl = directLoopbackGet, requestOpti
       return toolReply({
         generatedAt: timestamp(payload.generatedAt),
         total: finiteNumber(payload.total), offset: finiteNumber(payload.offset), limit: finiteNumber(payload.limit),
-        nextOffset: finiteNumber(payload.nextOffset), items: items.map(projectSummary),
+        nextOffset: finiteNumber(payload.nextOffset), truncated: payload.truncated === true, items: items.map(projectSummary),
       });
     }
     if (name === 'get_project_readiness') {
@@ -456,7 +461,7 @@ async function executeTool(name, input, getImpl = directLoopbackGet, requestOpti
       }
       return toolReply({
         total: finiteNumber(payload.total), offset: finiteNumber(payload.offset), limit: finiteNumber(payload.limit),
-        nextOffset: finiteNumber(payload.nextOffset), items: items.map(collectionSummary),
+        nextOffset: finiteNumber(payload.nextOffset), truncated: payload.truncated === true, items: items.map(collectionSummary),
       });
     }
     const payload = await readLocal(name, args, getImpl, requestOptions);
@@ -475,7 +480,7 @@ async function executeTool(name, input, getImpl = directLoopbackGet, requestOpti
         resultCount: finiteNumber(payload.sourceStatus?.resultCount),
       },
       generatedAt: timestamp(payload.generatedAt),
-      total: finiteNumber(payload.total), offset: finiteNumber(payload.offset), limit: finiteNumber(payload.limit),
+      total: finiteNumber(payload.total), offset: finiteNumber(payload.offset), limit: finiteNumber(payload.limit), truncated: payload.truncated === true,
       nextOffset: finiteNumber(payload.nextOffset), items: rows,
     });
   } catch (error) {
@@ -485,19 +490,38 @@ async function executeTool(name, input, getImpl = directLoopbackGet, requestOpti
   }
 }
 
+function validRequestId(value) {
+  return (typeof value === 'string' && value.length <= 256) || Number.isSafeInteger(value);
+}
+
+function protocolError(id, code, message) {
+  return { jsonrpc: '2.0', id, error: { code, message } };
+}
+
 export async function handleRpcMessage(message, getImpl = directLoopbackGet, requestOptions = {}) {
   if (!message || typeof message !== 'object' || Array.isArray(message) || message.jsonrpc !== '2.0') {
-    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC request.' } };
+    return protocolError(null, -32600, 'Invalid JSON-RPC request.');
   }
   const hasId = Object.hasOwn(message, 'id');
-  if (!hasId) return undefined;
   const id = message.id;
-  if (!(typeof id === 'string' || (typeof id === 'number' && Number.isFinite(id)) || id === null)) {
-    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC id.' } };
+  if (hasId && !validRequestId(id)) {
+    return protocolError(null, -32600, 'Invalid JSON-RPC id.');
   }
-  const params = message.params && typeof message.params === 'object' && !Array.isArray(message.params)
-    ? message.params : {};
+  if (typeof message.method !== 'string' || !message.method) return protocolError(hasId ? id : null, -32600, 'Invalid JSON-RPC method.');
+  if (Object.hasOwn(message, 'params') && (!message.params || typeof message.params !== 'object' || Array.isArray(message.params))) {
+    return hasId ? protocolError(id, -32602, 'Invalid method parameters.') : undefined;
+  }
+  const params = message.params ?? {};
+  if (!hasId) {
+    return undefined;
+  }
+  if (message.method.startsWith('notifications/')) return protocolError(id, -32600, 'Notifications must not include an id.');
   if (message.method === 'initialize') {
+    if (typeof params.protocolVersion !== 'string' || !params.capabilities || typeof params.capabilities !== 'object' || Array.isArray(params.capabilities)
+      || !params.clientInfo || typeof params.clientInfo !== 'object' || Array.isArray(params.clientInfo)
+      || typeof params.clientInfo.name !== 'string' || typeof params.clientInfo.version !== 'string') {
+      return protocolError(id, -32602, 'Invalid initialize parameters.');
+    }
     const requested = params.protocolVersion;
     return {
       jsonrpc: '2.0', id,
@@ -513,7 +537,10 @@ export async function handleRpcMessage(message, getImpl = directLoopbackGet, req
   if (message.method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: TOOL_DEFINITIONS } };
   if (message.method === 'tools/call') {
     const name = params.name;
-    const args = params.arguments ?? {};
+    if (Object.hasOwn(params, 'arguments') && (!params.arguments || typeof params.arguments !== 'object' || Array.isArray(params.arguments))) {
+      return protocolError(id, -32602, 'Tool arguments must be an object.');
+    }
+    const args = Object.hasOwn(params, 'arguments') ? params.arguments : {};
     if (typeof name !== 'string' || !TOOL_DEFINITIONS.some((tool) => tool.name === name)) {
       return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Unknown tool name.' } };
     }
@@ -531,12 +558,14 @@ async function writeLine(output, value, isOpen = () => true) {
     let writeDone = false;
     let drainDone = false;
     let errorTimer;
+    const writeDeadline = setTimeout(() => finish(false), 10_000);
     const cleanup = () => {
       output.removeListener('drain', onDrain);
       output.removeListener('close', onClose);
       output.removeListener('finish', onClose);
       output.removeListener('error', onError);
       if (errorTimer) clearImmediate(errorTimer);
+      clearTimeout(writeDeadline);
     };
     const finish = (success) => {
       if (settled) return;
@@ -572,20 +601,113 @@ async function writeLine(output, value, isOpen = () => true) {
   });
 }
 
+function raceAbort(value, signal) {
+  if (!signal) return Promise.resolve(value);
+  if (signal.aborted) return Promise.reject(Object.assign(new Error('Request cancelled.'), { name: 'AbortError' }));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    const finish = (complete, result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      complete(result);
+    };
+    const onAbort = () => finish(reject, Object.assign(new Error('Request cancelled.'), { name: 'AbortError' }));
+    signal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve(value).then((result) => finish(resolve, result), (error) => finish(reject, error));
+  });
+}
+
 export async function runStdio({ input = process.stdin, output = process.stdout, rpc = handleRpcMessage } = {}) {
   let pending = Buffer.alloc(0);
   let discarding = false;
   let outputOpen = !output.destroyed && output.writable !== false;
-  const stopped = Symbol('stdio stopped');
-  const controller = new AbortController();
-  let resolveShutdown;
-  const shutdown = new Promise((resolve) => { resolveShutdown = resolve; });
+  const activeRequests = new Map();
+  const requestTasks = new Set();
+  const outputQueue = [];
+  let outputWorker = null;
+  const abortRequests = () => {
+    for (const request of activeRequests.values()) request.controller.abort();
+  };
+  const settleQueuedOutput = () => {
+    for (const queued of outputQueue.splice(0)) queued.resolve(false);
+  };
   const stopOnOutputFailure = () => {
     if (!outputOpen) return;
     outputOpen = false;
-    controller.abort();
-    resolveShutdown(stopped);
+    abortRequests();
+    settleQueuedOutput();
     if (!input.destroyed && typeof input.destroy === 'function') input.destroy();
+  };
+  const enqueueResponse = (response) => {
+    if (!outputOpen || output.destroyed || output.writable === false) return Promise.resolve(false);
+    if (outputQueue.length >= MAX_QUEUED_RESPONSES) {
+      stopOnOutputFailure();
+      return Promise.resolve(false);
+    }
+    const result = new Promise((resolve) => outputQueue.push({ response, resolve }));
+    if (!outputWorker) {
+      outputWorker = (async () => {
+        while (outputOpen && outputQueue.length) {
+          const queued = outputQueue.shift();
+          const written = await writeLine(output, queued.response, () => outputOpen);
+          queued.resolve(written);
+          if (!written) stopOnOutputFailure();
+        }
+        settleQueuedOutput();
+      })().finally(() => {
+        outputWorker = null;
+        if (outputOpen && outputQueue.length) enqueueResponseWorker();
+      });
+    }
+    return result;
+  };
+  const enqueueResponseWorker = () => {
+    if (outputWorker || !outputOpen) return;
+    outputWorker = (async () => {
+      while (outputOpen && outputQueue.length) {
+        const queued = outputQueue.shift();
+        const written = await writeLine(output, queued.response, () => outputOpen);
+        queued.resolve(written);
+        if (!written) stopOnOutputFailure();
+      }
+      settleQueuedOutput();
+    })().finally(() => {
+      outputWorker = null;
+      if (outputOpen && outputQueue.length) enqueueResponseWorker();
+    });
+  };
+  const dispatch = (message) => {
+    const hasId = message && typeof message === 'object' && Object.hasOwn(message, 'id') && validRequestId(message.id);
+    const requestId = hasId ? message.id : undefined;
+    if (hasId && activeRequests.has(requestId)) {
+      void enqueueResponse(protocolError(requestId, -32600, 'A request with this id is already active.'));
+      return;
+    }
+    if (hasId && activeRequests.size >= MAX_IN_FLIGHT_REQUESTS) {
+      void enqueueResponse(protocolError(requestId, -32000, 'Too many active requests.'));
+      return;
+    }
+    const controller = new AbortController();
+    if (hasId) activeRequests.set(requestId, { controller });
+    let task;
+    task = (async () => {
+      let response;
+      try {
+        response = await raceAbort(
+          Promise.resolve().then(() => rpc(message, directLoopbackGet, { signal: controller.signal, timeoutMs: 10_000 })),
+          controller.signal,
+        );
+      } catch {
+        if (!controller.signal.aborted && outputOpen) response = protocolError(hasId ? requestId : null, -32603, 'Internal error.');
+      }
+      if (response && !controller.signal.aborted && outputOpen) await enqueueResponse(response);
+    })().finally(() => {
+      if (hasId && activeRequests.get(requestId)?.controller === controller) activeRequests.delete(requestId);
+      requestTasks.delete(task);
+    });
+    requestTasks.add(task);
   };
   output.on('error', stopOnOutputFailure);
   output.once('close', stopOnOutputFailure);
@@ -607,18 +729,20 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
         const line = frame.subarray(start, newline);
         start = newline + 1;
         if (line.length <= REQUEST_LINE_BYTES_MAX && line.length > 0) {
-          let response;
+          let message;
           try {
-            const message = JSON.parse(line.toString('utf8'));
-            response = await Promise.race([
-              Promise.resolve().then(() => rpc(message, directLoopbackGet, { signal: controller.signal, timeoutMs: 10_000 })),
-              shutdown,
-            ]);
+            message = JSON.parse(line.toString('utf8'));
           } catch {
-            response = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error.' } };
+            void enqueueResponse(protocolError(null, -32700, 'Parse error.'));
+            newline = frame.indexOf(0x0a, start);
+            continue;
           }
-          if (response === stopped || !outputOpen) return;
-          if (response && !await writeLine(output, response, () => outputOpen)) return;
+          if (message?.method === 'notifications/cancelled' && !Object.hasOwn(message, 'id')) {
+            const params = message.params;
+            if (message.jsonrpc === '2.0' && params && typeof params === 'object' && !Array.isArray(params) && validRequestId(params.requestId)) {
+              activeRequests.get(params.requestId)?.controller.abort();
+            }
+          } else dispatch(message);
         }
         newline = frame.indexOf(0x0a, start);
       }
@@ -628,9 +752,15 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
         discarding = true;
       }
     }
+    abortRequests();
+    await Promise.allSettled([...requestTasks]);
   } catch (error) {
     if (outputOpen) throw error;
   } finally {
+    abortRequests();
+    await Promise.allSettled([...requestTasks]);
+    settleQueuedOutput();
+    if (outputWorker) await outputWorker;
     output.removeListener('error', stopOnOutputFailure);
     output.removeListener('close', stopOnOutputFailure);
     output.removeListener('finish', stopOnOutputFailure);

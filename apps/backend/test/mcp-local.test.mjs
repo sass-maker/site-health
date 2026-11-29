@@ -223,6 +223,50 @@ test('projection dates are normalized and missing measurements stay explicit', a
   assert.deepEqual(JSON.parse(response.result.content[0].text), result);
 });
 
+test('domain contract rejects headline dates that disagree with the final series row', async () => {
+  const observedAt = '2026-11-30T12:00:00.000Z';
+  const row = { domain: 'alpha.example', status: 'fresh', observedAt, projects: [], signal: {
+    value: 42, observedAt, series: [{ value: 42, observedAt: '2026-11-30T12:01:00.000Z' }],
+  } };
+  const response = await handleRpcMessage({ jsonrpc: '2.0', id: 24, method: 'tools/call', params: { name: 'list_domain_outcomes', arguments: { limit: 1 } } }, fixtureFetch({ [MCP_ROUTE]: {
+    family: 'domains', generatedAt: observedAt, sourceStatus: { state: 'fresh', refreshState: 'succeeded', resultCount: 1, observedAt },
+    total: 1, offset: 0, limit: 1, nextOffset: null, items: [row],
+  } }));
+  assert.equal(response.result.isError, true);
+});
+
+test('local MCP pages stop at the advertised accessible offset ceiling', async () => {
+  const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
+  try {
+    const handler = createDashboardHandler({
+      store, localMcpEnabled: true, prewarmProjection: false,
+      projectsProvider: () => [], projectCollectionsProvider: () => Array.from({ length: 10_002 }, (_, i) => ({ id: `collection-${i}`, name: 'Collection', projectIds: [] })),
+      projectionProvider: () => ({ generatedAt: '2026-11-30T00:00:00.000Z', outcomes: { domains: [] } }),
+    });
+    const response = await invokeDashboard(handler, `${MCP_ROUTE}?tool=list_project_collections&limit=50&offset=10000`);
+    const payload = JSON.parse(response.body);
+    assert.equal(response.status, 200);
+    assert.equal(payload.total, 10_002);
+    assert.equal(payload.items.length, 1);
+    assert.equal(payload.nextOffset, null);
+    assert.equal(payload.truncated, true);
+  } finally { store.close(); }
+});
+
+test('versioned local read failures return generic text without leaking paths', async () => {
+  const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
+  try {
+    const handler = createDashboardHandler({
+      store, localMcpEnabled: true, prewarmProjection: false,
+      projectsProvider: () => [], projectionProvider: () => { throw new Error('failed at /private/owner/path'); },
+    });
+    const response = await invokeDashboard(handler, `${MCP_ROUTE}?tool=list_domain_outcomes&limit=1&offset=0`);
+    assert.equal(response.status, 500);
+    assert.equal(response.body, JSON.stringify({ error: 'Local Site Health MCP read failed.' }));
+    assert.equal(response.body.includes('/private/owner/path'), false);
+  } finally { store.close(); }
+});
+
 test('invalid tool arguments are bounded and unknown tool names use JSON-RPC invalid params', async () => {
   const invalid = await handleRpcMessage({
     jsonrpc: '2.0', id: 17, method: 'tools/call', params: { name: 'list_project_readiness', arguments: { '': 1, ['x'.repeat(1200)]: 2 } },
@@ -292,10 +336,15 @@ test('bounded filter results retain long-name matches and requested members beyo
 });
 
 test('initialization negotiates only the implemented protocol version', async () => {
-  const supported = await handleRpcMessage({ jsonrpc: '2.0', id: 19, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
-  const unsupported = await handleRpcMessage({ jsonrpc: '2.0', id: 20, method: 'initialize', params: { protocolVersion: '2099-01-01' } });
+  const params = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } };
+  const supported = await handleRpcMessage({ jsonrpc: '2.0', id: 19, method: 'initialize', params });
+  const unsupported = await handleRpcMessage({ jsonrpc: '2.0', id: 20, method: 'initialize', params: { ...params, protocolVersion: '2099-01-01' } });
   assert.equal(supported.result.protocolVersion, '2025-06-18');
   assert.equal(unsupported.result.protocolVersion, '2025-06-18');
+  assert.equal((await handleRpcMessage({ jsonrpc: '2.0', id: null, method: 'ping' })).error.code, -32600);
+  assert.equal((await handleRpcMessage({ jsonrpc: '2.0', id: 1.5, method: 'ping' })).error.code, -32600);
+  assert.equal((await handleRpcMessage({ jsonrpc: '2.0', id: 21, method: 'initialize', params: { protocolVersion: '2025-06-18' } })).error.code, -32602);
+  assert.equal((await handleRpcMessage({ jsonrpc: '2.0', id: 22, method: 'tools/call', params: { name: 'list_project_readiness', arguments: null } })).error.code, -32602);
 });
 
 test('direct transport pins the socket destination even when proxy variables are inherited', async () => {
@@ -360,7 +409,7 @@ test('stdio discards an entire oversized frame and recovers on the next frame', 
   assert.deepEqual(stdout.trim().split('\n').map((line) => JSON.parse(line).id), [23]);
 });
 
-test('stdio waits for output drain before processing the next request', async () => {
+test('stdio processes bounded concurrent requests while preserving output backpressure and listener cleanup', async () => {
   const input = new PassThrough();
   let writes = 0;
   const output = new Writable({
@@ -375,11 +424,66 @@ test('stdio waits for output drain before processing the next request', async ()
   const served = runStdio({ input, output, rpc: async (message) => { calls += 1; return { jsonrpc: '2.0', id: message.id, result: {} }; } });
   input.write(Array.from({ length: 24 }, (_, index) => JSON.stringify({ jsonrpc: '2.0', id: index, method: 'ping' })).join('\n') + '\n');
   await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(calls, 1);
+  assert.equal(calls, 24);
   input.end();
   await served;
   assert.equal(calls, 24);
   assert.deepEqual(Object.fromEntries(['drain', 'close', 'error'].map((event) => [event, output.listenerCount(event)])), baseline);
+});
+
+test('stdio cancellation aborts only the active request and continues the session', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let stdout = '';
+  output.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+  let started;
+  const didStart = new Promise((resolve) => { started = resolve; });
+  let aborted = false;
+  const served = runStdio({ input, output, rpc: (message, _get, { signal }) => {
+    if (message.method === 'slow') return new Promise((resolve) => {
+      started();
+      signal.addEventListener('abort', () => { aborted = true; resolve(undefined); }, { once: true });
+    });
+    return handleRpcMessage(message);
+  } });
+  input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'slow' })}\n`);
+  await didStart;
+  input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1, reason: 'cancelled' } })}\n${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' })}\n`);
+  input.end();
+  await served;
+  assert.equal(aborted, true);
+  assert.deepEqual(stdout.trim().split('\n').map((line) => JSON.parse(line).id), [2]);
+});
+
+test('stdio aborts in-flight RPCs on stdin EOF and handles long ping sessions', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let stdout = '';
+  let responseCount = 0;
+  output.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; responseCount += (chunk.match(/\n/gu) ?? []).length; });
+  let started;
+  const didStart = new Promise((resolve) => { started = resolve; });
+  let aborted = false;
+  const served = runStdio({ input, output, rpc: (message, _get, { signal }) => {
+    if (message.method === 'slow') return new Promise((resolve) => {
+      started();
+      signal.addEventListener('abort', () => { aborted = true; resolve(undefined); }, { once: true });
+    });
+    return { jsonrpc: '2.0', id: message.id, result: {} };
+  } });
+  input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 'slow', method: 'slow' })}\n`);
+  await didStart;
+  for (let start = 0; start < 600; start += 20) {
+    input.write(Array.from({ length: 20 }, (_, index) => JSON.stringify({ jsonrpc: '2.0', id: start + index, method: 'ping' })).join('\n') + '\n');
+    const expected = start + 20;
+    const deadline = Date.now() + 1000;
+    while (responseCount < expected && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 2));
+    assert.equal(responseCount, expected);
+  }
+  input.end();
+  await served;
+  assert.equal(aborted, true);
+  assert.equal(stdout.trim().split('\n').length, 600);
 });
 
 test('stdio silently discards oversized frames and continues', async () => {

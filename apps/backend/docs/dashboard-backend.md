@@ -154,8 +154,9 @@ omitted.
 Each tool uses one versioned GET at
 `/v1/metric-runs/site-health-local-mcp-v1`. The backend handles this reserved
 entry through the existing early metric-run route, before ordinary GET
-projection rebuilds. It checks the same authenticated-principal or loopback
-Host boundary used by private readiness reads, then returns compact, filtered
+projection rebuilds. It is enabled only for loopback-bound local listeners and
+requires both a loopback Host and a loopback TCP peer; hosted listeners disable
+the route even for authenticated owners. It returns compact, filtered
 results with the `site-health.local-mcp.v1` and non-persisting capability
 headers. An older backend handles the reserved path as an unknown metric run
 and returns 404 before rebuilding projections; the adapter does not retry an
