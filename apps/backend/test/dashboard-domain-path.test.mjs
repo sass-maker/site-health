@@ -156,8 +156,16 @@ test('legacy archive text fallback stays non-measured and is scrubbed through bo
     jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_domain_outcomes' },
   }, async () => ({
     status: 200,
-    headers: { 'x-site-health-projection-persistence': 'disabled' },
-    text: JSON.stringify(ownerOutcome),
+    headers: {
+      'x-site-health-local-mcp-contract': 'site-health.local-mcp.v1',
+      'x-site-health-projection-persistence': 'disabled',
+    },
+    text: JSON.stringify({
+      family: 'domains', generatedAt: input.now,
+      sourceStatus: { state: 'stale', refreshState: 'unknown', resultCount: 0, observedAt: null },
+      total: 1, offset: 0, limit: 20, nextOffset: null,
+      items: [{ ...ownerOutcome.rows.find((row) => row.domain === 'alpha.example'), observedAt: null, signal: null, status: 'not-measured' }],
+    }),
   }));
   const result = response.result.structuredContent;
   const alpha = result.items.find((row) => row.domain === 'alpha.example');

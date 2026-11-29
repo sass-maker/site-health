@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { fileURLToPath } from 'node:url';
 import { request as httpRequest } from 'node:http';
-import { once } from 'node:events';
 
 const DASHBOARD_ORIGIN = 'http://127.0.0.1:4187';
+const LOCAL_MCP_PATH = '/v1/metric-runs/site-health-local-mcp-v1';
 const PAGE_SIZE_MAX = 50;
 const OFFSET_MAX = 10_000;
 const RESPONSE_BYTES_MAX = 2 * 1024 * 1024;
@@ -120,7 +120,8 @@ function projectSummary(project) {
     platforms: Array.isArray(project?.platforms)
       ? project.platforms.filter((item) => typeof item === 'string').slice(0, 10).map((item) => item.slice(0, 80))
       : [],
-    priority: ['P0', 'P1', 'P2'].includes(project?.priority) ? project.priority : null,
+    priority: ['P0', 'P1', 'P2', 'P3', 'P4'].includes(project?.priority) ? project.priority : null,
+    priorityApplicable: typeof project?.priorityApplicable === 'boolean' ? project.priorityApplicable : null,
     revision: Number.isSafeInteger(project?.revision) && project.revision >= 0 ? project.revision : null,
     updatedAt: timestamp(project?.updatedAt),
     scores: {
@@ -157,7 +158,7 @@ function domainOutcomeSummary(row) {
     domain: string(row?.domain, 253),
     projects: Array.isArray(row?.projects)
       ? row.projects.slice(0, 40).map((project) => ({
-          id: string(project?.projectId, 80),
+          id: string(project?.id ?? project?.projectId, 80),
           name: string(project?.name, 120),
         }))
       : [],
@@ -182,8 +183,8 @@ export function directLoopbackGet(url, requestImpl = httpRequest) {
   return new Promise((resolve, reject) => {
     const request = requestImpl({
       protocol: 'http:', hostname: '127.0.0.1', port: 4187,
-      path: url.pathname, method: 'GET', agent: false,
-      headers: { accept: 'application/json', 'x-site-health-read-mode': 'non-persisting-v1' },
+      path: `${url.pathname}${url.search}`, method: 'GET', agent: false,
+      headers: { accept: 'application/json' },
     }, (response) => {
       const chunks = [];
       let bytes = 0;
@@ -209,18 +210,22 @@ export function directLoopbackGet(url, requestImpl = httpRequest) {
   });
 }
 
-async function readLocal(path, getImpl = directLoopbackGet) {
-  const url = new URL(path, DASHBOARD_ORIGIN);
-  if (url.origin !== DASHBOARD_ORIGIN || !['/health', '/v1/readiness', '/v1/project-collections', '/v1/outcomes/domains'].includes(url.pathname)) {
+async function readLocal(tool, args, getImpl = directLoopbackGet) {
+  const url = new URL(LOCAL_MCP_PATH, DASHBOARD_ORIGIN);
+  url.searchParams.set('tool', tool);
+  for (const [key, value] of Object.entries(args)) {
+    if (value !== undefined) url.searchParams.set(key, String(value));
+  }
+  if (url.origin !== DASHBOARD_ORIGIN || url.pathname !== LOCAL_MCP_PATH) {
     throw new Error('Unsupported local dashboard route.');
   }
-  const capability = await getImpl(new URL('/health', DASHBOARD_ORIGIN));
-  if (capability.status < 200 || capability.status >= 300
-    || capability.headers?.['x-site-health-projection-persistence'] !== 'disabled') {
-    throw new Error('Local dashboard does not support non-persisting projection reads. Restart Site Health with the current backend.');
-  }
   const response = await getImpl(url);
+  if (response.status === 404) throw new Error('Local dashboard does not support the versioned MCP read contract. Restart Site Health with the current backend.');
   if (response.status < 200 || response.status >= 300) throw new Error(`Local Site Health dashboard returned HTTP ${response.status}.`);
+  if (response.headers?.['x-site-health-local-mcp-contract'] !== 'site-health.local-mcp.v1'
+    || response.headers?.['x-site-health-projection-persistence'] !== 'disabled') {
+    throw new Error('Local dashboard did not confirm the versioned non-persisting MCP contract.');
+  }
   const text = response.text;
   if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > RESPONSE_BYTES_MAX) {
     throw new Error('Local dashboard response exceeded the 2 MiB limit.');
@@ -230,17 +235,6 @@ async function readLocal(path, getImpl = directLoopbackGet) {
   } catch {
     throw new Error('Local Site Health dashboard returned invalid JSON.');
   }
-}
-
-function page(items, limit, offset) {
-  const selected = items.slice(offset, offset + limit);
-  return {
-    total: items.length,
-    offset,
-    limit,
-    nextOffset: offset + selected.length < items.length ? offset + selected.length : null,
-    items: selected,
-  };
 }
 
 function toolReply(data) {
@@ -318,21 +312,18 @@ async function executeTool(name, input, getImpl = directLoopbackGet) {
   try {
     const args = validateArgs(name, input);
     if (name === 'list_project_readiness') {
-      const payload = await readLocal('/v1/readiness', getImpl);
-      if (!Array.isArray(payload?.projects)) throw new Error('Readiness response did not contain a project list.');
-      const needle = (args.query ?? '').toLocaleLowerCase();
-      const projects = payload.projects
-        .filter((project) => !needle || `${project?.id ?? ''} ${project?.name ?? ''}`.toLocaleLowerCase().includes(needle))
-        .map(projectSummary);
+      const payload = await readLocal(name, args, getImpl);
+      if (!Array.isArray(payload?.items)) throw new Error('Readiness response did not contain bounded project results.');
       return toolReply({
         generatedAt: timestamp(payload.generatedAt),
-        ...page(projects, args.limit, args.offset),
+        total: finiteNumber(payload.total), offset: finiteNumber(payload.offset), limit: finiteNumber(payload.limit),
+        nextOffset: finiteNumber(payload.nextOffset), items: payload.items.map(projectSummary),
       });
     }
     if (name === 'get_project_readiness') {
-      const payload = await readLocal('/v1/readiness', getImpl);
-      if (!Array.isArray(payload?.projects)) throw new Error('Readiness response did not contain a project list.');
-      const project = payload.projects.find((item) => item?.id === args.project_id);
+      const payload = await readLocal(name, args, getImpl);
+      const project = payload?.project;
+      if (!payload || typeof payload.found !== 'boolean') throw new Error('Readiness response did not contain a project result.');
       if (!project) return toolReply({ found: false, project_id: args.project_id, generatedAt: timestamp(payload.generatedAt) });
       return toolReply({
         found: true,
@@ -341,33 +332,29 @@ async function executeTool(name, input, getImpl = directLoopbackGet) {
       });
     }
     if (name === 'list_project_collections') {
-      const payload = await readLocal('/v1/project-collections', getImpl);
-      if (!Array.isArray(payload)) throw new Error('Project collection response was not an array.');
-      const collections = payload
-        .filter((item) => !args.project_id || item?.projectIds?.includes(args.project_id))
-        .map(collectionSummary);
-      return toolReply(page(collections, args.limit, args.offset));
+      const payload = await readLocal(name, args, getImpl);
+      if (!Array.isArray(payload?.items)) throw new Error('Project collection response did not contain bounded results.');
+      return toolReply({
+        total: finiteNumber(payload.total), offset: finiteNumber(payload.offset), limit: finiteNumber(payload.limit),
+        nextOffset: finiteNumber(payload.nextOffset), items: payload.items.map(collectionSummary),
+      });
     }
-    const payload = await readLocal('/v1/outcomes/domains', getImpl);
-    if (!Array.isArray(payload?.rows)) throw new Error('Domain outcome response did not contain rows.');
-    const normalizedDomain = args.domain?.toLocaleLowerCase();
-    const rows = payload.rows
-      .filter((item) => !args.project_id || item?.projects?.some((project) => project?.projectId === args.project_id))
-      .filter((item) => !normalizedDomain || String(item?.domain ?? '').toLocaleLowerCase() === normalizedDomain)
-      .map(domainOutcomeSummary);
-    const source = payload.source && typeof payload.source === 'object' ? payload.source : {};
+    const payload = await readLocal(name, args, getImpl);
+    if (!Array.isArray(payload?.items)) throw new Error('Domain outcome response did not contain bounded results.');
+    const rows = payload.items.map(domainOutcomeSummary);
     return toolReply({
       family: 'domains',
       sourceStatus: {
-        state: ['fresh', 'stale', 'refreshing', 'failed', 'unavailable'].includes(source.state) ? source.state : 'unknown',
-        cadence: string(source.cadence, 40),
-        observedAt: timestamp(source.observedAt),
-        lastSuccessAt: timestamp(source.lastSuccessAt),
-        period: string(source.period, 80),
-        resultCount: payload.rows.filter((row) => row?.status !== 'not-measured').length,
+        state: ['fresh', 'stale'].includes(payload.sourceStatus?.state) ? payload.sourceStatus.state : 'unknown',
+        refreshState: ['running', 'succeeded', 'failed', 'unavailable'].includes(payload.sourceStatus?.refreshState) ? payload.sourceStatus.refreshState : 'unknown',
+        cadence: string(payload.sourceStatus?.cadence, 40),
+        observedAt: timestamp(payload.sourceStatus?.observedAt),
+        refreshLastSuccessAt: timestamp(payload.sourceStatus?.refreshLastSuccessAt),
+        resultCount: finiteNumber(payload.sourceStatus?.resultCount),
       },
       generatedAt: timestamp(payload.generatedAt),
-      ...page(rows, args.limit, args.offset),
+      total: finiteNumber(payload.total), offset: finiteNumber(payload.offset), limit: finiteNumber(payload.limit),
+      nextOffset: finiteNumber(payload.nextOffset), items: rows,
     });
   } catch (error) {
     const known = error?.code === 'INVALID_TOOL_ARGUMENTS' || /^Local (Site Health|dashboard)/u.test(error?.message ?? '');
@@ -418,7 +405,20 @@ async function writeLine(output, value) {
   if (output.destroyed || output.writable === false) return false;
   try {
     if (!output.write(`${JSON.stringify(value)}\n`)) {
-      await Promise.race([once(output, 'drain'), once(output, 'close')]);
+      await new Promise((resolve) => {
+        const cleanup = () => {
+          output.removeListener('drain', onDrain);
+          output.removeListener('close', onClose);
+          output.removeListener('error', onError);
+        };
+        const finish = (writable) => { cleanup(); resolve(writable); };
+        const onDrain = () => finish(true);
+        const onClose = () => finish(false);
+        const onError = () => finish(false);
+        output.once('drain', onDrain);
+        output.once('close', onClose);
+        output.once('error', onError);
+      });
     }
   } catch {
     return false;

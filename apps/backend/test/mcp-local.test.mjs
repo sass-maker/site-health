@@ -9,14 +9,31 @@ import { directLoopbackGet, handleRpcMessage, runStdio } from '../scripts/mcp-lo
 import { createDashboardHandler } from '../lib/dashboard-backend/service.mjs';
 import { DashboardStore } from '../lib/dashboard-backend/store.mjs';
 
-const serverPath = fileURLToPath(new URL('../scripts/mcp-local.mjs', import.meta.url));
+const MCP_ROUTE = '/v1/metric-runs/site-health-local-mcp-v1';
 
 function fixtureFetch(payloadByPath, calls = []) {
   return async (url) => {
-    calls.push({ url: String(url), options: { hostname: '127.0.0.1', port: 4187, method: 'GET', agent: false, headers: { accept: 'application/json', 'x-site-health-read-mode': 'non-persisting-v1' } } });
+    calls.push({ url: String(url), options: { hostname: '127.0.0.1', port: 4187, method: 'GET', agent: false, headers: { accept: 'application/json' } } });
     const payload = payloadByPath[new URL(url).pathname];
-    return { status: 200, headers: { 'x-site-health-projection-persistence': 'disabled' }, text: JSON.stringify(payload ?? {}) };
+    return { status: 200, headers: {
+      'x-site-health-local-mcp-contract': 'site-health.local-mcp.v1',
+      'x-site-health-projection-persistence': 'disabled',
+    }, text: JSON.stringify(payload ?? {}) };
   };
+}
+
+async function invokeDashboard(handler, url, host = '127.0.0.1:4187') {
+  const response = {
+    headers: {},
+    setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
+    writeHead(status, headers) {
+      this.status = status;
+      Object.assign(this.headers, Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value])));
+    },
+    end(body) { this.body = body; },
+  };
+  await handler({ url, method: 'GET', headers: { host }, socket: { remoteAddress: '127.0.0.1' } }, response);
+  return response;
 }
 
 test('stdio transport performs the MCP handshake and lists read-only tools via the documented launch command', async (t) => {
@@ -66,58 +83,91 @@ test('stdio transport performs the MCP handshake and lists read-only tools via t
 
 test('project readiness lookup returns allowlisted aggregates over credential-free fixed loopback GET', async () => {
   const calls = [];
-  const payload = {
-    generatedAt: '2026-11-30T00:00:00.000Z', schemaVersion: 1,
-    projects: [{
+  const projectPayload = {
       id: 'anchor', name: 'Anchor', form: 'Native app', platforms: ['macOS'], priority: 'P0',
-      revision: 3, updatedAt: '2026-11-29T12:00:00.000Z',
+      priorityApplicable: true, revision: 3, updatedAt: '2026-11-29T12:00:00.000Z',
       scores: {
         product: { effort: { level: 2, status: 'assessed', score: 4, total: 5, verified: 3, notes: 'private note' }, results: { score: 1, total: 4, qualified: 1 } },
         growth: { effort: { level: 1, status: 'unknown', score: 2, total: 5 }, results: { score: 0, total: 4 } },
       },
       measurementCoverage: { current: 3, missing: 1, owner_private: 55 },
       state: { ownerNotes: 'private owner note' }, evidence: [{ path: '/private/owner/path' }], coverageGaps: ['private details'],
-    }],
   };
   const response = await handleRpcMessage({
     jsonrpc: '2.0', id: 9, method: 'tools/call',
     params: { name: 'get_project_readiness', arguments: { project_id: 'anchor' } },
-  }, fixtureFetch({ '/v1/readiness': payload }, calls));
+  }, fixtureFetch({ [MCP_ROUTE]: { generatedAt: '2026-11-30T00:00:00.000Z', found: true, project: projectPayload } }, calls));
   const project = response.result.structuredContent.project;
   assert.equal(response.id, 9);
   assert.equal(project.id, 'anchor');
+  assert.equal(project.priorityApplicable, true);
   assert.equal(project.scores.product.effort.score, 4);
   assert.deepEqual(project.measurementCoverage, { current: 3, missing: 1 });
   assert.equal('state' in project, false);
   assert.equal('evidence' in project, false);
   assert.equal('coverageGaps' in project, false);
   assert.equal(JSON.stringify(project).includes('private'), false);
-  assert.deepEqual(calls.map((call) => call.url), ['http://127.0.0.1:4187/health', 'http://127.0.0.1:4187/v1/readiness']);
-  assert.equal(calls[1].options.method, 'GET');
-  assert.equal(calls[1].options.hostname, '127.0.0.1');
-  assert.equal(calls[1].options.port, 4187);
-  assert.equal(calls[1].options.agent, false);
-  assert.deepEqual(calls[1].options.headers, { accept: 'application/json', 'x-site-health-read-mode': 'non-persisting-v1' });
+  assert.equal(calls.length, 1);
+  const callUrl = new URL(calls[0].url);
+  assert.equal(callUrl.pathname, MCP_ROUTE);
+  assert.equal(callUrl.searchParams.get('tool'), 'get_project_readiness');
+  assert.equal(callUrl.searchParams.get('project_id'), 'anchor');
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.hostname, '127.0.0.1');
+  assert.equal(calls[0].options.port, 4187);
+  assert.equal(calls[0].options.agent, false);
+  assert.deepEqual(calls[0].options.headers, { accept: 'application/json' });
   assert.deepEqual(JSON.parse(response.result.content[0].text), response.result.structuredContent);
+});
+
+test('readiness producer, list, and lookup preserve ranked, exempt, and pending priority applicability', async (t) => {
+  const projects = [
+    { id: 'rank-three', name: 'Rank Three', lifecycle: { status: 'active' }, priority: 'P3', priorityApplicable: true },
+    { id: 'rank-four', name: 'Rank Four', lifecycle: { status: 'active' }, priority: 'P4', priorityApplicable: true },
+    { id: 'exempt', name: 'Exempt', lifecycle: { status: 'active' }, priority: null, priorityApplicable: false },
+    { id: 'pending', name: 'Pending', lifecycle: { status: 'active' }, priority: null, priorityApplicable: true },
+  ];
+  const store = new DashboardStore({ databasePath: ':memory:', projects });
+  t.after(() => store.close());
+  const handler = createDashboardHandler({
+    store, visibilityPortfolio: { eligible: [], scheduleIntent: {} }, clarityRegistryProvider: () => ({}),
+    projectionProvider: ({ now }) => ({ generatedAt: now, outcomes: { domains: [], search: [], performance: [], seoAudit: [], geoAwareness: [], aiAwareness: [] } }),
+  });
+  const get = async (url) => {
+    const response = await invokeDashboard(handler, new URL(url).pathname + new URL(url).search);
+    return { status: response.status, headers: response.headers, text: response.body };
+  };
+  const list = await handleRpcMessage({
+    jsonrpc: '2.0', id: 30, method: 'tools/call', params: { name: 'list_project_readiness' },
+  }, get);
+  const observed = list.result.structuredContent.items.map(({ id, priority, priorityApplicable }) => ({ id, priority, priorityApplicable }));
+  assert.deepEqual(observed, projects.map(({ id, priority, priorityApplicable }) => ({ id, priority, priorityApplicable })).sort((left, right) => left.id.localeCompare(right.id)));
+  for (const expected of projects) {
+    const lookup = await handleRpcMessage({
+      jsonrpc: '2.0', id: 31, method: 'tools/call', params: { name: 'get_project_readiness', arguments: { project_id: expected.id } },
+    }, get);
+    assert.equal(lookup.result.structuredContent.project.priority, expected.priority);
+    assert.equal(lookup.result.structuredContent.project.priorityApplicable, expected.priorityApplicable);
+  }
 });
 
 test('domain outcomes omit provenance and bound result rows and history', async () => {
   const payload = {
-    family: 'domains', generatedAt: '2026-11-30T00:00:00.000Z', schemaVersion: 'dashboard.owner-outcome.v1',
-    source: { state: 'fresh', cadence: 'daily', resultCount: 1, provenance: ['/private/path'] },
-    rows: [{
+    family: 'domains', generatedAt: '2026-11-30T00:00:00.000Z',
+    sourceStatus: { state: 'fresh', refreshState: 'succeeded', cadence: 'weekly', resultCount: 1, observedAt: '2026-11-30T00:00:00.000Z' },
+    total: 1, offset: 0, limit: 1, nextOffset: null,
+    items: [{
       domain: 'example.com', provider: 'ahrefs', status: 'fresh', observedAt: '2026-11-30T00:00:00.000Z',
-      projects: [{ projectId: 'anchor', name: 'Anchor', ownerNote: 'not exported' }],
+      projects: [{ id: 'anchor', name: 'Anchor' }],
       signal: {
         label: 'Domain Rating', value: 42, observedAt: '2026-11-30T00:00:00.000Z',
         series: Array.from({ length: 20 }, (_, index) => ({ observedAt: `2026-11-${String(index + 1).padStart(2, '0')}`, value: index })),
       },
-      provenance: { path: '/private/path' },
     }],
   };
   const response = await handleRpcMessage({
     jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'list_domain_outcomes', arguments: { project_id: 'anchor', limit: 1 } },
-  }, fixtureFetch({ '/v1/outcomes/domains': payload }));
+  }, fixtureFetch({ [MCP_ROUTE]: payload }));
   const result = response.result.structuredContent;
   assert.equal(result.items.length, 1);
   assert.equal(result.items[0].signal.series.length, 12);
@@ -133,11 +183,14 @@ test('project collections expose only bounded canonical identifiers', async () =
   const response = await handleRpcMessage({
     jsonrpc: '2.0', id: 11, method: 'tools/call',
     params: { name: 'list_project_collections', arguments: { project_id: 'site-health', limit: 3 } },
-  }, fixtureFetch({ '/v1/project-collections': [
-    { id: 'fleet', name: 'Fleet', rootDomain: 'sassmaker.com', priority: 'P1', projectIds: ['site-health', 'saas-maker'], description: 'omitted', path: '/private/path' },
-    { id: 'p3', name: 'P3 collection', priority: 'P3', projectIds: ['site-health'] },
-    { id: 'p4', name: 'P4 collection', priority: 'P4', projectIds: ['site-health'] },
-  ] }));
+  }, fixtureFetch({ [MCP_ROUTE]: {
+    total: 3, offset: 0, limit: 3, nextOffset: null,
+    items: [
+      { id: 'fleet', name: 'Fleet', rootDomain: 'sassmaker.com', priority: 'P1', projectIds: ['site-health', 'saas-maker'] },
+      { id: 'p3', name: 'P3 collection', priority: 'P3', projectIds: ['site-health'] },
+      { id: 'p4', name: 'P4 collection', priority: 'P4', projectIds: ['site-health'] },
+    ],
+  } }));
   assert.deepEqual(response.result.structuredContent.items[0], {
     id: 'fleet', name: 'Fleet', rootDomain: 'sassmaker.com', priority: 'P1',
     projectIds: ['site-health', 'saas-maker'],
@@ -149,15 +202,18 @@ test('project collections expose only bounded canonical identifiers', async () =
 test('projection dates are normalized and missing measurements stay explicit', async () => {
   const response = await handleRpcMessage({
     jsonrpc: '2.0', id: 16, method: 'tools/call', params: { name: 'list_domain_outcomes' },
-  }, fixtureFetch({ '/v1/outcomes/domains': {
+  }, fixtureFetch({ [MCP_ROUTE]: {
     generatedAt: '2026-02-31T00:00:00.000Z',
-    source: { state: 'fresh', resultCount: 9, observedAt: 'opaque source field' },
-    rows: [{ domain: 'archive.example', status: 'not-measured', observedAt: 'untrusted legacy archive text', signal: { observedAt: 'not-a-date', value: null } }],
+    sourceStatus: { state: 'stale', refreshState: 'succeeded', resultCount: 0, observedAt: 'opaque source field' },
+    total: 1, offset: 0, limit: 20, nextOffset: null,
+    items: [{ domain: 'archive.example', status: 'not-measured', observedAt: 'untrusted legacy archive text', signal: { observedAt: 'not-a-date', value: null } }],
   } }));
   const result = response.result.structuredContent;
   assert.equal(result.generatedAt, null);
   assert.equal(result.sourceStatus.observedAt, null);
   assert.equal(result.sourceStatus.resultCount, 0);
+  assert.equal(result.sourceStatus.state, 'stale');
+  assert.equal(result.sourceStatus.refreshState, 'succeeded');
   assert.equal(result.items[0].status, 'not-measured');
   assert.equal(result.items[0].observedAt, null);
   assert.equal(result.items[0].signal.observedAt, null);
@@ -198,7 +254,7 @@ test('direct transport pins the socket destination even when proxy variables are
   request.end = () => { queueMicrotask(() => { response.emit('end'); }); };
   request.destroy = (error) => request.emit('error', error);
   try {
-    const result = await directLoopbackGet(new URL('http://127.0.0.1:4187/v1/readiness'), (value, callback) => {
+    const result = await directLoopbackGet(new URL(`http://127.0.0.1:4187${MCP_ROUTE}?tool=list_project_readiness`), (value, callback) => {
       options = value;
       queueMicrotask(() => callback(response));
       return request;
@@ -208,7 +264,7 @@ test('direct transport pins the socket destination even when proxy variables are
     assert.equal(options.port, 4187);
     assert.equal(options.agent, false);
     assert.equal(options.method, 'GET');
-    assert.equal(options.path, '/v1/readiness');
+    assert.equal(options.path, `${MCP_ROUTE}?tool=list_project_readiness`);
   } finally {
     for (const [key, value] of Object.entries(original)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -240,17 +296,19 @@ test('stdio waits for output drain before processing the next request', async ()
       setTimeout(callback, writes === 1 ? 40 : 0);
     },
   });
+  const baseline = Object.fromEntries(['drain', 'close', 'error'].map((event) => [event, output.listenerCount(event)]));
   let calls = 0;
   const served = runStdio({ input, output, rpc: async (message) => { calls += 1; return { jsonrpc: '2.0', id: message.id, result: {} }; } });
-  input.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n{"jsonrpc":"2.0","id":2,"method":"ping"}\n');
+  input.write(Array.from({ length: 24 }, (_, index) => JSON.stringify({ jsonrpc: '2.0', id: index, method: 'ping' })).join('\n') + '\n');
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(calls, 1);
   input.end();
   await served;
-  assert.equal(calls, 2);
+  assert.equal(calls, 24);
+  assert.deepEqual(Object.fromEntries(['drain', 'close', 'error'].map((event) => [event, output.listenerCount(event)])), baseline);
 });
 
-test('all MCP dashboard GET routes advertise non-persisting reads and leave checkpoints untouched', async (t) => {
+test('all versioned MCP reads advertise the compact contract and leave checkpoints untouched', async (t) => {
   const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
   t.after(() => store.close());
   const handler = createDashboardHandler({
@@ -263,7 +321,7 @@ test('all MCP dashboard GET routes advertise non-persisting reads and leave chec
       outcomes: { domains: [], search: [], performance: [], seoAudit: [], geoAwareness: [], aiAwareness: [] },
     }),
   });
-  const read = async (path) => {
+  const read = async (query) => {
     const response = {
       headers: {},
       setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
@@ -271,21 +329,113 @@ test('all MCP dashboard GET routes advertise non-persisting reads and leave chec
       end(body) { this.body = body; },
     };
     await handler({
-      url: path, method: 'GET', headers: { host: '127.0.0.1:4187', 'x-site-health-read-mode': 'non-persisting-v1' },
+      url: `${MCP_ROUTE}?${new URLSearchParams(query)}`, method: 'GET', headers: { host: '127.0.0.1:4187' },
       socket: { remoteAddress: '127.0.0.1' },
     }, response);
     return response;
   };
-  for (const path of ['/health', '/v1/readiness', '/v1/project-collections', '/v1/outcomes/domains']) {
-    const response = await read(path);
-    assert.equal(response.status, 200, path);
-    assert.equal(response.headers['x-site-health-projection-persistence'], 'disabled', path);
+  for (const query of [
+    { tool: 'list_project_readiness' },
+    { tool: 'get_project_readiness', project_id: 'site-health' },
+    { tool: 'list_project_collections' },
+    { tool: 'list_domain_outcomes' },
+  ]) {
+    const response = await read(query);
+    assert.equal(response.status, 200, query.tool);
+    assert.equal(response.headers['x-site-health-local-mcp-contract'], 'site-health.local-mcp.v1', query.tool);
+    assert.equal(response.headers['x-site-health-projection-persistence'], 'disabled', query.tool);
   }
   assert.equal(store.database.prepare('SELECT COUNT(*) AS count FROM projection_checkpoints').get().count, 0);
   assert.equal(store.listEvents().length, 0);
 });
 
-test('non-persisting route mode fails closed if the backend lacks the capability', async () => {
+test('readiness page and exact lookup compact before serialization for a large owner projection', async (t) => {
+  const projects = Array.from({ length: 88 }, (_, index) => ({
+    id: `project-${String(index).padStart(2, '0')}`,
+    name: `${String(index).padStart(2, '0')} ${'N'.repeat(24_000)}`,
+    lifecycle: { status: 'active' }, priority: 'P3', priorityApplicable: true, form: 'Web app', platforms: ['web'],
+  }));
+  const store = new DashboardStore({ databasePath: ':memory:', projects });
+  t.after(() => store.close());
+  const handler = createDashboardHandler({
+    store,
+    visibilityPortfolio: { eligible: [], scheduleIntent: {} },
+    clarityRegistryProvider: () => ({}),
+    projectCollectionsProvider: () => [],
+    projectionProvider: ({ now }) => ({
+      generatedAt: now,
+      outcomes: { domains: [], search: [], performance: [], seoAudit: [], geoAwareness: [], aiAwareness: [] },
+    }),
+  });
+  const full = await invokeDashboard(handler, '/v1/readiness');
+  assert.equal(full.status, 200);
+  assert.ok(Buffer.byteLength(full.body) > 2 * 1024 * 1024);
+  const checkpointCount = store.database.prepare('SELECT COUNT(*) AS count FROM projection_checkpoints').get().count;
+
+  const getUrl = `${MCP_ROUTE}?tool=get_project_readiness&project_id=project-00`;
+  const lookup = await invokeDashboard(handler, getUrl);
+  assert.equal(lookup.status, 200);
+  const exact = JSON.parse(lookup.body);
+  assert.equal(exact.project.id, 'project-00');
+  assert.equal(exact.project.name.length, 120);
+  assert.equal(exact.project.priority, 'P3');
+  assert.equal(exact.project.priorityApplicable, true);
+  assert.ok(Buffer.byteLength(lookup.body) < 10_000);
+  assert.equal('evidence' in exact.project, false);
+
+  const list = await invokeDashboard(handler, `${MCP_ROUTE}?tool=list_project_readiness&limit=1&offset=0`);
+  assert.equal(list.status, 200);
+  const page = JSON.parse(list.body);
+  assert.equal(page.total, 88);
+  assert.equal(page.items.length, 1);
+  assert.ok(Buffer.byteLength(list.body) < 10_000);
+  assert.equal(store.database.prepare('SELECT COUNT(*) AS count FROM projection_checkpoints').get().count, checkpointCount);
+});
+
+test('domain freshness, observation time, and counts use the same valid measured rows', async (t) => {
+  const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
+  t.after(() => store.close());
+  const at = new Date().toISOString();
+  const future = new Date(Date.now() + 10 * 60_000).toISOString();
+  const handler = createDashboardHandler({
+    store,
+    now: () => at,
+    visibilityPortfolio: { eligible: [], scheduleIntent: {} },
+    projectionProvider: () => ({ generatedAt: at, outcomes: { domains: [
+      { domain: 'archive.example', status: 'not-measured', observedAt: at, projects: [], signal: null },
+      { domain: 'future.example', status: 'fresh', observedAt: future, projects: [], signal: { label: 'Domain rating', value: 99, observedAt: future } },
+      { domain: 'malformed.example', status: 'fresh', observedAt: '2026-02-31T00:00:00.000Z', projects: [], signal: { label: 'Domain rating', value: 99 } },
+      { domain: 'measured.example', status: 'fresh', observedAt: at, projects: [], signal: { label: 'Domain rating', value: 42, observedAt: at } },
+    ] } }),
+  });
+  const invokeTool = async (domain) => handleRpcMessage({
+    jsonrpc: '2.0', id: 35, method: 'tools/call', params: { name: 'list_domain_outcomes', arguments: { domain } },
+  }, async (url) => {
+    const result = await invokeDashboard(handler, new URL(url).pathname + new URL(url).search);
+    return { status: result.status, headers: result.headers, text: result.body };
+  });
+  const archive = await invokeTool('archive.example');
+  assert.equal(archive.result.structuredContent.sourceStatus.state, 'stale');
+  assert.equal(archive.result.structuredContent.sourceStatus.observedAt, null);
+  assert.equal(archive.result.structuredContent.sourceStatus.resultCount, 0);
+  assert.equal(archive.result.structuredContent.items[0].status, 'not-measured');
+  const futureResult = await invokeTool('future.example');
+  assert.equal(futureResult.result.structuredContent.sourceStatus.state, 'stale');
+  assert.equal(futureResult.result.structuredContent.sourceStatus.observedAt, null);
+  assert.equal(futureResult.result.structuredContent.sourceStatus.resultCount, 0);
+  assert.equal(futureResult.result.structuredContent.total, 0);
+  const malformed = await invokeTool('malformed.example');
+  assert.equal(malformed.result.structuredContent.sourceStatus.state, 'stale');
+  assert.equal(malformed.result.structuredContent.sourceStatus.observedAt, null);
+  assert.equal(malformed.result.structuredContent.sourceStatus.resultCount, 0);
+  assert.equal(malformed.result.structuredContent.total, 0);
+  const measured = await invokeTool('measured.example');
+  assert.equal(measured.result.structuredContent.sourceStatus.state, 'fresh');
+  assert.equal(measured.result.structuredContent.sourceStatus.observedAt, at);
+  assert.equal(measured.result.structuredContent.sourceStatus.resultCount, 1);
+});
+
+test('versioned MCP route fails closed if the backend lacks non-persisting projection support', async () => {
   let rebuilds = 0;
   const response = {
     headers: {},
@@ -297,18 +447,11 @@ test('non-persisting route mode fails closed if the backend lacks the capability
     store: { projects: [], rebuildProjections() { rebuilds += 1; return {}; } },
     visibilityPortfolio: { eligible: [], scheduleIntent: {} },
   });
-  const health = {
-    headers: {},
-    setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
-    writeHead(status, headers) { this.status = status; Object.assign(this.headers, Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]))); },
-    end(body) { this.body = body; },
-  };
-  await handler({ url: '/health', method: 'GET', headers: { 'x-site-health-read-mode': 'non-persisting-v1' } }, health);
-  assert.equal(health.status, 200);
-  assert.equal(health.headers['x-site-health-projection-persistence'], undefined);
-  assert.equal(rebuilds, 0);
-  await handler({ url: '/v1/project-collections', method: 'GET', headers: { host: '127.0.0.1:4187', 'x-site-health-read-mode': 'non-persisting-v1' }, socket: { remoteAddress: '127.0.0.1' } }, response);
+  await handler({ url: `${MCP_ROUTE}?tool=list_project_collections`, method: 'GET', headers: { host: '127.0.0.1:4187' }, socket: { remoteAddress: '127.0.0.1' } }, response);
   assert.equal(response.status, 503);
+  assert.equal(rebuilds, 0);
+  const remote = await invokeDashboard(handler, `${MCP_ROUTE}?tool=list_project_collections`, 'external.example');
+  assert.equal(remote.status, 403);
   assert.equal(rebuilds, 0);
 });
 
@@ -326,17 +469,17 @@ test('invalid bounds and ids fail before any route request', async () => {
   assert.equal(calls.length, 0);
 });
 
-test('older dashboard backends fail the read capability probe before projection routes run', async () => {
+test('older dashboard backends fail the single versioned read before any projection retry', async () => {
   const calls = [];
   const response = await handleRpcMessage({
     jsonrpc: '2.0', id: 24, method: 'tools/call', params: { name: 'list_project_readiness' },
   }, async (url) => {
     calls.push(new URL(url).pathname);
-    return { status: 200, headers: {}, text: '{}' };
+    return { status: 404, headers: {}, text: '{"error":"metric run not found"}' };
   });
   assert.equal(response.result.isError, true);
   assert.match(response.result.content[0].text, /Restart Site Health/u);
-  assert.deepEqual(calls, ['/health']);
+  assert.deepEqual(calls, [MCP_ROUTE]);
 });
 
 test('readiness lists cap page size and HTTP response bytes', async () => {
@@ -344,7 +487,10 @@ test('readiness lists cap page size and HTTP response bytes', async () => {
   const paged = await handleRpcMessage({
     jsonrpc: '2.0', id: 14, method: 'tools/call',
     params: { name: 'list_project_readiness', arguments: { limit: 3, offset: 4 } },
-  }, fixtureFetch({ '/v1/readiness': { generatedAt: '2026-11-30T00:00:00.000Z', projects } }));
+  }, fixtureFetch({ [MCP_ROUTE]: {
+    generatedAt: '2026-11-30T00:00:00.000Z', total: projects.length, offset: 4, limit: 3,
+    nextOffset: 7, items: projects.slice(4, 7),
+  } }));
   assert.equal(paged.result.structuredContent.total, 75);
   assert.equal(paged.result.structuredContent.items.length, 3);
   assert.equal(paged.result.structuredContent.nextOffset, 7);
@@ -353,8 +499,8 @@ test('readiness lists cap page size and HTTP response bytes', async () => {
     jsonrpc: '2.0', id: 15, method: 'tools/call', params: { name: 'list_project_readiness' },
   }, async (url) => ({
     status: 200,
-    headers: { 'x-site-health-projection-persistence': 'disabled' },
-    text: new URL(url).pathname === '/health' ? '{}' : 'x'.repeat(2 * 1024 * 1024 + 1),
+    headers: { 'x-site-health-local-mcp-contract': 'site-health.local-mcp.v1', 'x-site-health-projection-persistence': 'disabled' },
+    text: 'x'.repeat(2 * 1024 * 1024 + 1),
   }));
   assert.equal(oversized.result.isError, true);
   assert.match(oversized.result.content[0].text, /2 MiB limit/u);

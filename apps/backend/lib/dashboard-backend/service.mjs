@@ -25,6 +25,128 @@ import { readUiLibraryCoverage, uiLibraryCoverage } from './ui-library-coverage.
 import { readUiPages } from './ui-library-pages.mjs';
 
 const MAX_REQUEST_BYTES = 32 * 1024;
+const LOCAL_MCP_ROUTE_ID = 'site-health-local-mcp-v1';
+const LOCAL_MCP_ID = /^[a-z0-9][a-z0-9-]{0,79}$/u;
+const LOCAL_MCP_PAGE_MAX = 50;
+const LOCAL_MCP_OFFSET_MAX = 10_000;
+const LOCAL_MCP_DAY_MS = 24 * 60 * 60 * 1000;
+
+function localMcpScore(score = {}) {
+  const output = {};
+  for (const key of ['score', 'total', 'qualified', 'level', 'verified', 'assessed', 'applicable']) {
+    if (Number.isFinite(score[key])) output[key] = score[key];
+  }
+  if (score.status !== undefined) {
+    output.status = ['applicable', 'unknown', 'exempt', 'assessed', 'not-assessed'].includes(score.status) ? score.status : null;
+  }
+  return output;
+}
+
+function localMcpProject(project) {
+  const scores = project?.scores ?? {};
+  const coverage = project?.measurementCoverage ?? {};
+  return {
+    id: String(project?.id ?? '').slice(0, 80),
+    name: String(project?.name ?? '').slice(0, 120),
+    form: typeof project?.form === 'string' ? project.form.slice(0, 80) : null,
+    platforms: Array.isArray(project?.platforms) ? project.platforms.filter((item) => typeof item === 'string').slice(0, 10).map((item) => item.slice(0, 80)) : [],
+    priority: ['P0', 'P1', 'P2', 'P3', 'P4'].includes(project?.priority) ? project.priority : null,
+    priorityApplicable: typeof project?.priorityApplicable === 'boolean' ? project.priorityApplicable : null,
+    revision: Number.isSafeInteger(project?.revision) && project.revision >= 0 ? project.revision : null,
+    updatedAt: typeof project?.updatedAt === 'string' ? project.updatedAt.slice(0, 40) : null,
+    scores: {
+      product: { effort: localMcpScore(scores.product?.effort), results: localMcpScore(scores.product?.results) },
+      growth: { effort: localMcpScore(scores.growth?.effort), results: localMcpScore(scores.growth?.results) },
+    },
+    measurementCoverage: Object.fromEntries(Object.entries(coverage)
+      .filter(([key, value]) => ['current', 'stale', 'missing', 'invalid', 'retained', 'exempt'].includes(key) && Number.isSafeInteger(value) && value >= 0)),
+  };
+}
+
+function localMcpCollection(collection) {
+  return {
+    id: typeof collection?.id === 'string' ? collection.id.slice(0, 100) : null,
+    name: typeof collection?.name === 'string' ? collection.name.slice(0, 120) : null,
+    rootDomain: typeof collection?.rootDomain === 'string' ? collection.rootDomain.slice(0, 253) : null,
+    priority: ['P0', 'P1', 'P2', 'P3', 'P4'].includes(collection?.priority) ? collection.priority : null,
+    projectIds: Array.isArray(collection?.projectIds) ? collection.projectIds.filter((id) => typeof id === 'string' && LOCAL_MCP_ID.test(id)).slice(0, 40) : [],
+  };
+}
+
+function localMcpTimestamp(value) {
+  if (typeof value !== 'string') return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2}))$/u.exec(value);
+  if (!match) return null;
+  const [, year, month, day, hour, minute, second, offsetHour = '00', offsetMinute = '00'] = match;
+  const calendar = new Date(0);
+  calendar.setUTCFullYear(Number(year), Number(month) - 1, Number(day));
+  calendar.setUTCHours(0, 0, 0, 0);
+  if (calendar.getUTCFullYear() !== Number(year) || calendar.getUTCMonth() !== Number(month) - 1
+    || calendar.getUTCDate() !== Number(day) || Number(hour) > 23 || Number(minute) > 59
+    || Number(second) > 59 || Number(offsetHour) > 23 || Number(offsetMinute) > 59) return null;
+  const time = Date.parse(value);
+  if (!Number.isFinite(time)) return null;
+  const canonical = new Date(time).toISOString();
+  return Number.isFinite(Date.parse(canonical)) ? canonical : null;
+}
+
+function localMcpDomain(row) {
+  const signal = row?.signal && typeof row.signal === 'object' ? row.signal : {};
+  return {
+    domain: typeof row?.domain === 'string' ? row.domain.slice(0, 253) : null,
+    projects: Array.isArray(row?.projects) ? row.projects.slice(0, 40).map((project) => ({
+      id: typeof project?.projectId === 'string' ? project.projectId.slice(0, 80) : null,
+      name: typeof project?.name === 'string' ? project.name.slice(0, 120) : null,
+    })) : [],
+    provider: typeof row?.provider === 'string' ? row.provider.slice(0, 80) : null,
+    status: ['fresh', 'stale', 'invalid', 'unavailable', 'retained', 'unknown', 'not-measured'].includes(row?.status) ? row.status : 'unknown',
+    observedAt: typeof row?.observedAt === 'string' ? row.observedAt.slice(0, 40) : null,
+    signal: {
+      label: typeof signal.label === 'string' ? signal.label.slice(0, 100) : null,
+      value: Number.isFinite(signal.value) ? signal.value : null,
+      observedAt: typeof signal.observedAt === 'string' ? signal.observedAt.slice(0, 40) : null,
+      series: Array.isArray(signal.series) ? signal.series.slice(-12).map((point) => ({
+        observedAt: typeof point?.observedAt === 'string' ? point.observedAt.slice(0, 40) : null,
+        value: Number.isFinite(point?.value) ? point.value : null,
+      })) : [],
+    },
+  };
+}
+
+function localMcpPage(items, { limit, offset }, project = (item) => item) {
+  const selected = items.slice(offset, offset + limit).map(project);
+  return { total: items.length, offset, limit, nextOffset: offset + selected.length < items.length ? offset + selected.length : null, items: selected };
+}
+
+function localMcpArgs(url) {
+  const tool = url.searchParams.get('tool');
+  const allowed = {
+    list_project_readiness: ['tool', 'query', 'limit', 'offset'],
+    get_project_readiness: ['tool', 'project_id'],
+    list_project_collections: ['tool', 'project_id', 'limit', 'offset'],
+    list_domain_outcomes: ['tool', 'project_id', 'domain', 'limit', 'offset'],
+  }[tool];
+  if (!allowed) throw Object.assign(new Error('Unknown local MCP operation.'), { statusCode: 400 });
+  if ([...url.searchParams.keys()].some((key) => !allowed.includes(key))
+    || [...new Set(url.searchParams.keys())].some((key) => url.searchParams.getAll(key).length > 1)) {
+    throw Object.assign(new Error('Invalid local MCP query parameters.'), { statusCode: 400 });
+  }
+  const projectId = url.searchParams.get('project_id') ?? undefined;
+  if (projectId !== undefined && !LOCAL_MCP_ID.test(projectId)) throw Object.assign(new Error('Invalid local MCP project id.'), { statusCode: 400 });
+  if (tool === 'get_project_readiness' && projectId === undefined) throw Object.assign(new Error('project_id is required.'), { statusCode: 400 });
+  const query = url.searchParams.get('query') ?? undefined;
+  const domain = url.searchParams.get('domain') ?? undefined;
+  if (query !== undefined && query.length > 100) throw Object.assign(new Error('Invalid local MCP query.'), { statusCode: 400 });
+  if (domain !== undefined && domain.length > 253) throw Object.assign(new Error('Invalid local MCP domain.'), { statusCode: 400 });
+  const limit = Number(url.searchParams.get('limit') ?? 20);
+  const offset = Number(url.searchParams.get('offset') ?? 0);
+  if (tool !== 'get_project_readiness'
+    && (!Number.isInteger(limit) || limit < 1 || limit > LOCAL_MCP_PAGE_MAX
+      || !Number.isInteger(offset) || offset < 0 || offset > LOCAL_MCP_OFFSET_MAX)) {
+    throw Object.assign(new Error('Invalid local MCP page bounds.'), { statusCode: 400 });
+  }
+  return { tool, projectId, query, domain, limit, offset };
+}
 
 function json(response, status, body) {
   const encoded = JSON.stringify(body);
@@ -215,19 +337,87 @@ export function createDashboardHandler({
     // happened to poll its run receipt to completion.
     return rebuildDashboardProjection(projections);
   };
+  const readinessPayload = (projections) => {
+    let clarity = {};
+    try {
+      const registry = clarityRegistryProvider();
+      clarity = Object.fromEntries(projections.projects.map((project) => [project.id, readClarityProjection(store, project.id, registry)]));
+    } catch { /* Missing Clarity configuration must not hide independent evidence. */ }
+    const currentEvidence = readinessObservations(projections.projects, cachedDashboardProjection(projections), clarity);
+    return buildReadinessProjection({ ...projections, uiCoverage: readUiLibraryCoverage(), coverageProvider: uiLibraryCoverage, generatedAt: now(), observations: [...currentEvidence, ...readinessObservationProvider(projections.projects)] });
+  };
+  const handleLocalMcpRead = (url, request, response, verifiedPrincipal) => {
+    // This route is kept inside the pre-projection metric-run dispatch. Older
+    // backends return 404 here before their ordinary reads can write checkpoints.
+    if (!verifiedPrincipal && !loopbackHostAllowed(request)) return json(response, 403, { error: 'owner authentication required' });
+    if (store.supportsNonPersistingProjections !== true) return json(response, 503, { error: 'non-persisting projection reads are unavailable' });
+    const args = localMcpArgs(url);
+    const at = now();
+    let data;
+    if (args.tool === 'list_project_readiness' || args.tool === 'get_project_readiness') {
+      const projections = readCurrentProjections({ persistCheckpoint: false });
+      const full = readinessPayload(projections);
+      if (args.tool === 'get_project_readiness') {
+        const project = full.projects.find((item) => item.id === args.projectId) ?? null;
+        data = { generatedAt: full.generatedAt, found: Boolean(project), project: project ? localMcpProject(project) : null };
+      } else {
+        const needle = (args.query ?? '').trim().toLocaleLowerCase();
+        const filtered = full.projects.filter((project) => !needle || `${project.id} ${project.name}`.toLocaleLowerCase().includes(needle));
+        data = { generatedAt: full.generatedAt, ...localMcpPage(filtered, args, localMcpProject) };
+      }
+    } else if (args.tool === 'list_project_collections') {
+      const filtered = projectCollectionsProvider().filter((collection) => !args.projectId || collection?.projectIds?.includes(args.projectId));
+      data = localMcpPage(filtered, args, localMcpCollection);
+    } else {
+      const projections = readCurrentProjections({ persistCheckpoint: false });
+      const projection = cachedDashboardProjection(projections);
+      const receipt = readRefreshReceipt(store, 'drank');
+      const outcome = outcomeProjection(projection, 'domains', { receipt, now: at });
+      const normalizedDomain = args.domain?.trim().toLocaleLowerCase();
+      const filtered = outcome.rows
+        .filter((row) => !args.projectId || row?.projects?.some((project) => project?.projectId === args.projectId))
+        .filter((row) => !normalizedDomain || String(row?.domain ?? '').toLocaleLowerCase() === normalizedDomain);
+      const measured = filtered.filter((row) => row?.status !== 'not-measured'
+        && localMcpTimestamp(row?.observedAt) !== null
+        && Date.parse(localMcpTimestamp(row.observedAt)) <= Date.parse(at) + 5 * 60_000);
+      const latest = measured.map((row) => row.observedAt).sort((left, right) => Date.parse(right) - Date.parse(left))[0] ?? null;
+      const fresh = latest !== null && Date.parse(at) - Date.parse(latest) <= LOCAL_MCP_DAY_MS * 7;
+      const visibleRows = filtered.filter((row) => row?.status === 'not-measured'
+        || (localMcpTimestamp(row?.observedAt) !== null && Date.parse(localMcpTimestamp(row.observedAt)) <= Date.parse(at) + 5 * 60_000));
+      const page = localMcpPage(visibleRows, args, (row) => row?.status === 'not-measured'
+        ? localMcpDomain({ ...row, observedAt: null, signal: null })
+        : localMcpDomain(row));
+      data = {
+        family: 'domains', generatedAt: at,
+        sourceStatus: {
+          state: fresh ? 'fresh' : 'stale',
+          refreshState: ['running', 'succeeded', 'failed', 'unavailable'].includes(receipt?.state) ? receipt.state : 'unknown',
+          cadence: outcome.source?.cadence ?? 'weekly',
+          observedAt: latest,
+          refreshLastSuccessAt: typeof receipt?.lastSuccessAt === 'string' ? receipt.lastSuccessAt.slice(0, 40) : null,
+          resultCount: measured.length,
+        },
+        ...page,
+      };
+    }
+    response.setHeader('x-site-health-local-mcp-contract', 'site-health.local-mcp.v1');
+    response.setHeader('x-site-health-projection-persistence', 'disabled');
+    return json(response, 200, data);
+  };
   if (prewarmProjection) {
     try { rebuildDashboardProjection(); }
     catch (error) { projectionState = 'unavailable'; console.error(`Dashboard projection prewarm unavailable: ${error.message}`); }
   }
-  const handleEarlyRoutes = (url, method, response, request) => {
+  const handleEarlyRoutes = (url, method, response, request, verifiedPrincipal) => {
     if (method === 'GET' && url.pathname === '/health') {
-      if (request.headers['x-site-health-read-mode'] === 'non-persisting-v1' && store.supportsNonPersistingProjections === true) {
-        response.setHeader('x-site-health-projection-persistence', 'disabled');
-      }
       return json(response, 200, { ok: true, service: 'site-health-backend', database: 'available', projection: projectionState, brandEvidence: 'native-v2' });
     }
     const metricRunMatch = url.pathname.match(/^\/v1\/metric-runs\/([^/]+)$/);
+    if (metricRunMatch && decodeURIComponent(metricRunMatch[1]) === LOCAL_MCP_ROUTE_ID && method !== 'GET') {
+      return json(response, 405, { error: 'method not allowed' });
+    }
     if (method === 'GET' && metricRunMatch) {
+      if (decodeURIComponent(metricRunMatch[1]) === LOCAL_MCP_ROUTE_ID) return handleLocalMcpRead(url, request, response, verifiedPrincipal);
       const run = resolvedMetricRunController.get(decodeURIComponent(metricRunMatch[1]));
       if (run && run.state !== 'running' && !completedMetricRuns.has(run.runId)) {
         completedMetricRuns.add(run.runId);
@@ -250,13 +440,7 @@ export function createDashboardHandler({
       }) });
     }
     if (url.pathname === '/v1/readiness') {
-      let clarity = {};
-      try {
-        const registry = clarityRegistryProvider();
-        clarity = Object.fromEntries(projections.projects.map(project => [project.id, readClarityProjection(store, project.id, registry)]));
-      } catch { /* Missing Clarity configuration must not hide independent evidence. */ }
-      const currentEvidence = readinessObservations(projections.projects, cachedDashboardProjection(projections), clarity);
-      return json(response, 200, buildReadinessProjection({ ...projections, uiCoverage: readUiLibraryCoverage(), coverageProvider: uiLibraryCoverage, generatedAt: now(), observations: [...currentEvidence, ...readinessObservationProvider(projections.projects)] }));
+      return json(response, 200, readinessPayload(projections));
     }
     if (url.pathname === '/v1/projects') return json(response, 200, projections.projects);
     if (url.pathname === '/v1/project-collections') return json(response, 200, projectCollectionsProvider());
@@ -344,7 +528,7 @@ export function createDashboardHandler({
       if (method === 'GET' && ['/v1/readiness', '/v1/ui-library', '/v1/project-collections'].includes(url.pathname) && !verifiedPrincipal && !loopbackHostAllowed(request)) {
         return json(response, 403, { error: 'Unknown dashboard host' });
       }
-      if (handleEarlyRoutes(url, method, response, request)) return;
+      if (handleEarlyRoutes(url, method, response, request, verifiedPrincipal)) return;
       const browserError = method !== 'GET' ? browserMutationError(request, allowedOrigin) : null;
       if (browserError) return json(response, browserError[0], { error: browserError[1] });
 

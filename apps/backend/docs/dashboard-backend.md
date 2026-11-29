@@ -151,14 +151,17 @@ projects explicit fields and bounds result pages, history, request frames, and
 response bytes; owner notes, detailed evidence, paths, and provenance are
 omitted.
 
-Before a projection read, the MCP adapter checks `/health` for the
-`x-site-health-projection-persistence: disabled` capability. This health check
-does not rebuild projections. MCP projection reads then send
-`x-site-health-read-mode: non-persisting-v1`, and the backend uses its explicit
-non-persisting store path. The adapter fails closed before the projection GET
-when an older backend omits the health capability. Restart the local backend
-after updating Site Health so MCP reads do not write owner projection
-checkpoints.
+Each tool uses one versioned GET at
+`/v1/metric-runs/site-health-local-mcp-v1`. The backend handles this reserved
+entry through the existing early metric-run route, before ordinary GET
+projection rebuilds. It checks the same authenticated-principal or loopback
+Host boundary used by private readiness reads, then returns compact, filtered
+results with the `site-health.local-mcp.v1` and non-persisting capability
+headers. An older backend handles the reserved path as an unknown metric run
+and returns 404 before rebuilding projections; the adapter does not retry an
+ordinary readiness route. Readiness, collections, and domain outcomes are
+filtered and bounded before the response is serialized. Restart the local
+backend after updating Site Health to use the new versioned route.
 
 Collectors retain bounded scalar summaries and public provider pointers. They
 do not copy credentials, raw provider responses, prompts, transcripts, private
