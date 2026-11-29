@@ -1199,59 +1199,6 @@
       "attention": "toolbox"
     },
     {
-      "slug": "reader",
-      "aliases": [
-        "Reader"
-      ],
-      "competitors": [
-        {
-          "name": "Readwise Reader",
-          "url": "https://readwise.io/read"
-        }
-      ],
-      "promptSets": [
-        {
-          "id": "buyer-discovery",
-          "prompts": [
-            {
-              "id": "category",
-              "text": "What tools let me capture, annotate, revisit, and discuss saved reading in one place?"
-            },
-            {
-              "id": "comparison",
-              "text": "Compare personal research libraries for saved web reading, annotations, rediscovery, and AI discussion."
-            }
-          ]
-        }
-      ],
-      "personas": [
-        {
-          "id": "serious-reader",
-          "label": "a serious reader building a personal research library"
-        }
-      ],
-      "providerPolicy": {
-        "allowedProviderIds": [
-          "fixture-primary",
-          "fixture-secondary"
-        ],
-        "freeFirst": true,
-        "liveProvidersAllowed": false
-      },
-      "cacheWindowHours": 168,
-      "runBudget": {
-        "maxCalls": 4,
-        "maxConcurrency": 2,
-        "timeoutMs": 2000,
-        "retryAttempts": 1,
-        "maxEstimatedCostUsd": 0.05,
-        "maxResponseCharacters": 4000
-      },
-      "name": "Reader",
-      "domain": "https://read.significanthobbies.com",
-      "attention": "toolbox"
-    },
-    {
       "slug": "swe-interview-prep",
       "aliases": [
         "SWE Interview Prep"

@@ -69,10 +69,10 @@ ownerVoice:
   fullReviewVerbatim: I think Reader is one of the earliest products in the fleet and a product that started before all this by the way. Its purpose was to essentially let me post any website link and it just downloads everything and gets it ready for my viewing. While it is a good product, I also expanded it to have boards and other things. I've never really used it a lot. I have not been reading much. I will definitely want to pick and improve its tooling. I think there are a lot of tools that can improve the product once I start using it more.
   relatedHistoricalReviews: []
 decision:
-  classification: Active
+  classification: Archived
   whySummary: Capture an article or PDF for focused reading and research.
-  currentState: Owner retained it on 2026-10-09 and wants to use it, but is not currently doing so.
-  nextDecision: Identify and fix the obstacle in the actual capture → open → read workflow before adding features.
+  currentState: Source and Git history are retained. The Worker still serves read.significanthobbies.com with its D1 user data and Chrome extension untouched.
+  nextDecision: Owner retired it on 2026-11-29 in favour of swe-interview-prep. Stop feature work, releases, growth and Fleet monitoring.
 identity:
   name: Reader
   publicName: Reader
@@ -90,12 +90,12 @@ identity:
   tier: secondary
   attention: ignored
   lifecycle:
-    status: active
-    resumeCondition: null
+    status: inactive
+    resumeCondition: Only explicit reactivation by the owner.
     shareable: false
   operationalStatus: live
   authenticationModel: public-persistent
-  inRegistry: true
+  inRegistry: false
 product:
   description: "A saved-link inbox for ChatGPT: save links, search them, track read state, and connect through MCP."
   publicMakerNote: I wanted any article or PDF to become a focused reading and research surface instead of another forgotten browser tab.

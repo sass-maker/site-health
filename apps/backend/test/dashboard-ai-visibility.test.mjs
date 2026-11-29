@@ -131,7 +131,8 @@ test('the retained AI visibility baseline has product-specific fixture coverage'
   const portfolio = loadAiVisibilityPortfolio();
   assert.equal(portfolio.excluded.length, 0);
   assert.equal(portfolio.eligible.every((project) => canonicalIds.has(project.slug)), true);
-  assert.equal(portfolio.eligible.length, 38);
+  assert.equal(portfolio.eligible.length, 36);
+  assert.equal(portfolio.eligible.some((project) => project.slug === 'reader'), false);
   assert.equal(portfolio.eligible.some((project) => project.slug === 'significanthobbies'), false);
   for (const project of portfolio.eligible) {
     // Every identity keeps its own two-prompt buyer-discovery fixture set.
@@ -419,20 +420,23 @@ test('provider observation ingestion rejects incomplete provenance and unknown p
   );
 });
 
-test('provider observation all-project gate requires the exact canonical 38', () => {
+test('provider observation all-project gate requires every eligible project', () => {
   const portfolio = loadAiVisibilityPortfolio();
-  assert.equal(portfolio.eligible.length, 38);
+  const [omitted, ...remaining] = portfolio.eligible;
   assert.throws(
     () => prepareProviderObservationRuns({
       bundle: {
         schema: 'fleet.ai-visibility-provider-observations.v1',
-        runs: [providerObservationRun(portfolio.eligible[0])],
+        runs: remaining.map((project) => providerObservationRun(project)),
       },
       portfolio,
       engine,
       requireAll: true,
     }),
-    /do not cover the canonical 38/,
+    {
+      message: `Provider observations do not cover the canonical ${portfolio.eligible.length}: `
+        + `missing=${omitted.slug} extra=none`,
+    },
   );
 
   const prepared = prepareProviderObservationRuns({
@@ -444,7 +448,7 @@ test('provider observation all-project gate requires the exact canonical 38', ()
     engine,
     requireAll: true,
   });
-  assert.equal(prepared.length, 38);
+  assert.equal(prepared.length, portfolio.eligible.length);
 });
 
 test('offline observations do not enable direct live provider execution', async () => {
