@@ -559,12 +559,13 @@ export function createDashboardHandler({
     if (outcomeMatch) {
       const family = outcomeMatch[1];
       const source = OUTCOME_SOURCES[family];
+      const observedAt = projections.generatedAt ?? now();
       return json(
         response,
         200,
-        outcomeProjection(cachedDashboardProjection(projections), family, {
+        outcomeProjection(cachedDashboardProjection(projections, observedAt), family, {
           receipt: readRefreshReceipt(store, source),
-          now: now(),
+          now: observedAt,
         }),
       );
     }

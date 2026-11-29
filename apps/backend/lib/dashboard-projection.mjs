@@ -1,6 +1,7 @@
 import { PERFORMANCE_TARGET } from './dashboard-backend/performance-policy.mjs';
 import { psiArtifactContexts } from './dashboard-backend/psi-artifact-context.mjs';
 import { observationFreshness, CLOCK_TOLERANCE_MS, selectDomainRatingSamples } from './dashboard-backend/measurement-contract.mjs';
+import { EVIDENCE_POLICIES } from './dashboard-backend/evidence-freshness.mjs';
 import { coverageTargets, readIndexCoverage, summarizeIndexCoverage } from './search-index-coverage.mjs';
 import { indexFollowupSummary } from './search-index-followups.mjs';
 import { execFileSync } from 'node:child_process';
@@ -114,7 +115,9 @@ function drankProjection(fleetRoot, catalog, home, now) {
       .filter((item) => item && typeof item === 'object' && !Array.isArray(item)
         && numeric(item.ts) !== null && Number.isFinite(new Date(Number(item.ts)).getTime()) && numeric(item.dr) !== null);
     const latest = history.at(-1);
-    const observedAt = latest?.observedAt ?? legacyPayload.lastUpdated ?? null;
+    // Archive-level metadata dates describe the file, not a domain observation.
+    // Only a qualified sample may contribute freshness or a measurement date.
+    const observedAt = latest?.observedAt ?? null;
     return {
       domain,
       provider: nativeRecord ? 'Ahrefs' : legacyRecord ? 'Drank archive' : null,
@@ -123,7 +126,7 @@ function drankProjection(fleetRoot, catalog, home, now) {
         .filter((project) => (project.domains ?? []).some((item) =>
           registrableDomain(normalizedDomain(item)) === domain))
         .map((project) => ({ projectId: project.id, name: project.name ?? project.id })),
-      status: latest ? observedState(observedAt, now, 14 * DAY_MS) : rawHistory.length ? 'invalid' : 'not-measured',
+      status: latest ? observedState(observedAt, now, EVIDENCE_POLICIES.drank.maximumAgeMs) : rawHistory.length ? 'invalid' : 'not-measured',
       observedAt,
       signal: signal(
         'Domain rating',

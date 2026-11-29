@@ -209,9 +209,9 @@ test('legacy archive annotation is scrubbed by the real versioned handler before
   const dashboard = buildDashboardProjection(input);
   const raw = dashboard.outcomes.domains.find((row) => row.domain === 'alpha.example');
   assert.equal(raw.status, 'not-measured');
-  assert.equal(raw.observedAt, 'private archive annotation');
+  assert.equal(raw.observedAt, null);
   const ownerOutcome = outcomeProjection(dashboard, 'domains', { now: input.now });
-  assert.equal(ownerOutcome.rows.find((row) => row.domain === 'alpha.example').observedAt, 'private archive annotation');
+  assert.equal(ownerOutcome.rows.find((row) => row.domain === 'alpha.example').observedAt, null);
   const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
   t.after(() => store.close());
   const response = await invokeLocalMcp(localMcpHandler(input, store), { domain: 'alpha.example' });
@@ -226,6 +226,72 @@ test('legacy archive annotation is scrubbed by the real versioned handler before
   assert.equal(result.sourceStatus.resultCount, 0);
   assert.equal(result.sourceStatus.state, 'stale');
   assert.equal(store.database.prepare('SELECT COUNT(*) AS count FROM projection_checkpoints').get().count, 0);
+});
+
+test('ordinary readiness and domain outcomes survive malformed archive metadata without counting it as evidence', async (t) => {
+  const { root, input } = fixture(t);
+  const now = Date.parse(input.now);
+  writeNative(root, { 'alpha.example': { history: [{ ts: now, dr: 42 }] } });
+  writeLegacy(root, { 'beta.example': { history: [{ ts: now, dr: 101 }] } }, { toString: null });
+  const archives = [
+    { value: null, expected: 'not-measured' },
+    { value: { domains: null, lastUpdated: { toString: null } }, expected: 'not-measured' },
+    { value: { domains: { 'beta.example': null }, lastUpdated: { toString: null } }, expected: 'not-measured' },
+    { value: { domains: { 'beta.example': { history: [{ ts: now, dr: 101 }] } }, lastUpdated: { toString: null } }, expected: 'invalid' },
+  ];
+  for (const { value: archive, expected } of archives) {
+    const path = join(root, 'archive/drank/data/fleet-dr.json');
+    if (archive === null) writeFileSync(path, 'null');
+    else writeFileSync(path, JSON.stringify(archive));
+    const projected = buildDashboardProjection(input).outcomes.domains;
+    const alpha = projected.find((row) => row.domain === 'alpha.example');
+    assert.equal(alpha.signal.value, 42);
+    assert.equal(alpha.observedAt, new Date(input.now).toISOString());
+    assert.doesNotThrow(() => projected.find((row) => row.domain === 'beta.example'));
+
+    const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
+    t.after(() => store.close());
+    const handler = localMcpHandler(input, store);
+    const readiness = await invokeRoute(handler, '/v1/readiness');
+    const outcomes = await invokeRoute(handler, '/v1/outcomes/domains');
+    const localMcp = await invokeLocalMcp(handler, { domain: 'alpha.example' });
+    assert.equal(readiness.status, 200);
+    assert.equal(outcomes.status, 200);
+    assert.equal(localMcp.status, 200);
+    const payload = JSON.parse(outcomes.body);
+    assert.equal(payload.source.resultCount, 1);
+    assert.equal(payload.rows.find((row) => row.domain === 'alpha.example').status, 'fresh');
+    const invalid = payload.rows.find((row) => row.domain === 'beta.example');
+    assert.equal(invalid.status, expected);
+    assert.equal(invalid.observedAt, null);
+    const mcpPayload = JSON.parse(localMcp.body);
+    assert.equal(mcpPayload.items[0].domain, 'alpha.example');
+    assert.equal(mcpPayload.items[0].signal.value, 42);
+  }
+});
+
+test('ordinary Drank outcome uses one projection clock and the shared seven-day freshness boundary', async (t) => {
+  const { root, input } = fixture(t);
+  const now = Date.parse(input.now);
+  for (const [age, expectedStatus] of [[7, 'fresh'], [8, 'stale']]) {
+    writeLegacy(root, { 'alpha.example': { history: [{ ts: now - age * 86_400_000, dr: 42 }] } });
+    const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
+    t.after(() => store.close());
+    let clockCalls = 0;
+    const handler = localMcpHandler(input, store, () => {
+      clockCalls += 1;
+      return new Date(now + (clockCalls - 1) * 1000).toISOString();
+    });
+    const response = await invokeRoute(handler, '/v1/outcomes/domains');
+    assert.equal(response.status, 200);
+    assert.equal(clockCalls, 1);
+    const payload = JSON.parse(response.body);
+    const alpha = payload.rows.find((row) => row.domain === 'alpha.example');
+    assert.equal(alpha.status, expectedStatus);
+    assert.equal(payload.source.state, expectedStatus);
+    assert.equal(payload.generatedAt, new Date(input.now).toISOString());
+    assert.equal(payload.source.freshUntil, new Date(now - age * 86_400_000 + 7 * 86_400_000).toISOString());
+  }
 });
 
 test('real versioned MCP handler validates rating, future clock, weekly age, and abandoned refresh evidence', async (t) => {

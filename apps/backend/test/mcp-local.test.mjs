@@ -455,6 +455,61 @@ test('stdio cancellation aborts only the active request and continues the sessio
   assert.deepEqual(stdout.trim().split('\n').map((line) => JSON.parse(line).id), [2]);
 });
 
+test('stdio drops a cancelled response while it is waiting behind stdout backpressure', async () => {
+  const input = new PassThrough();
+  let releaseFirst;
+  const writtenIds = [];
+  const output = new Writable({
+    highWaterMark: 1,
+    write(chunk, _encoding, callback) {
+      writtenIds.push(JSON.parse(String(chunk).trim()).id);
+      if (writtenIds.length === 1) releaseFirst = callback;
+      else callback();
+    },
+  });
+  let calls = 0;
+  const signals = new Map();
+  const served = runStdio({ input, output, rpc: async (message, _get, { signal }) => {
+    calls += 1;
+    signals.set(message.id, signal);
+    return { jsonrpc: '2.0', id: message.id, result: {} };
+  } });
+  input.write([1, 2, 3].map((id) => JSON.stringify({ jsonrpc: '2.0', id, method: 'ping' })).join('\n') + '\n');
+  const deadline = Date.now() + 1000;
+  while (calls < 3 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 2));
+  assert.equal(calls, 3);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } })}\n`);
+  const cancellationDeadline = Date.now() + 1000;
+  while (Date.now() < cancellationDeadline && !signals.get(2)?.aborted) await new Promise((resolve) => setTimeout(resolve, 2));
+  assert.equal(signals.get(2)?.aborted, true);
+  assert.deepEqual(writtenIds, [1]);
+  releaseFirst?.();
+  const deadlineToDrain = Date.now() + 1000;
+  while (writtenIds.length < 2 && Date.now() < deadlineToDrain) await new Promise((resolve) => setTimeout(resolve, 2));
+  assert.deepEqual(writtenIds, [1, 3]);
+  input.end();
+  await served;
+  assert.deepEqual(writtenIds, [1, 3]);
+});
+
+test('stdio drains a burst larger than the in-flight limit without ending the session', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let stdout = '';
+  output.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+  const served = runStdio({ input, output });
+  input.write(Array.from({ length: 97 }, (_, id) => JSON.stringify({ jsonrpc: '2.0', id, method: 'ping' })).join('\n') + '\n');
+  const deadline = Date.now() + 1000;
+  while (stdout.split('\n').length < 98 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 2));
+  input.end();
+  await served;
+  const replies = stdout.trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(replies.length, 97);
+  assert.ok(replies.every((reply) => reply.result && !reply.error));
+  assert.deepEqual(replies.map((reply) => reply.id), Array.from({ length: 97 }, (_, id) => id));
+});
+
 test('stdio aborts in-flight RPCs on stdin EOF and handles long ping sessions', async () => {
   const input = new PassThrough();
   const output = new PassThrough();

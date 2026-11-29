@@ -11,6 +11,7 @@ const REQUEST_LINE_BYTES_MAX = 1024 * 1024;
 const DOMAIN_FRESHNESS_MS = 7 * 24 * 60 * 60 * 1000;
 const CLOCK_TOLERANCE_MS = 5 * 60 * 1000;
 const MAX_IN_FLIGHT_REQUESTS = 32;
+const MAX_PENDING_REQUESTS = 128;
 const MAX_QUEUED_RESPONSES = 64;
 const PROJECT_ID = /^[a-z0-9][a-z0-9-]{0,79}$/u;
 const PROTOCOL_VERSION = '2025-06-18';
@@ -626,12 +627,16 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
   const activeRequests = new Map();
   const requestTasks = new Set();
   const outputQueue = [];
+  const outputSpaceWaiters = [];
+  const pendingRequests = [];
+  let inFlightRequests = 0;
   let outputWorker = null;
   const abortRequests = () => {
     for (const request of activeRequests.values()) request.controller.abort();
   };
   const settleQueuedOutput = () => {
     for (const queued of outputQueue.splice(0)) queued.resolve(false);
+    for (const resolve of outputSpaceWaiters.splice(0)) resolve(false);
   };
   const stopOnOutputFailure = () => {
     if (!outputOpen) return;
@@ -640,17 +645,19 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
     settleQueuedOutput();
     if (!input.destroyed && typeof input.destroy === 'function') input.destroy();
   };
-  const enqueueResponse = (response) => {
-    if (!outputOpen || output.destroyed || output.writable === false) return Promise.resolve(false);
-    if (outputQueue.length >= MAX_QUEUED_RESPONSES) {
-      stopOnOutputFailure();
-      return Promise.resolve(false);
+  const enqueueResponse = async (response, signal) => {
+    while (outputOpen && outputQueue.length >= MAX_QUEUED_RESPONSES) {
+      const available = await new Promise((resolve) => outputSpaceWaiters.push(resolve));
+      if (!available) return false;
     }
-    const result = new Promise((resolve) => outputQueue.push({ response, resolve }));
+    if (!outputOpen || output.destroyed || output.writable === false || signal?.aborted) return false;
+    const result = new Promise((resolve) => outputQueue.push({ response, resolve, signal }));
     if (!outputWorker) {
       outputWorker = (async () => {
         while (outputOpen && outputQueue.length) {
           const queued = outputQueue.shift();
+          outputSpaceWaiters.shift()?.(true);
+          if (queued.signal?.aborted) { queued.resolve(false); continue; }
           const written = await writeLine(output, queued.response, () => outputOpen);
           queued.resolve(written);
           if (!written) stopOnOutputFailure();
@@ -668,6 +675,8 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
     outputWorker = (async () => {
       while (outputOpen && outputQueue.length) {
         const queued = outputQueue.shift();
+        outputSpaceWaiters.shift()?.(true);
+        if (queued.signal?.aborted) { queued.resolve(false); continue; }
         const written = await writeLine(output, queued.response, () => outputOpen);
         queued.resolve(written);
         if (!written) stopOnOutputFailure();
@@ -678,36 +687,55 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
       if (outputOpen && outputQueue.length) enqueueResponseWorker();
     });
   };
-  const dispatch = (message) => {
-    const hasId = message && typeof message === 'object' && Object.hasOwn(message, 'id') && validRequestId(message.id);
-    const requestId = hasId ? message.id : undefined;
-    if (hasId && activeRequests.has(requestId)) {
-      void enqueueResponse(protocolError(requestId, -32600, 'A request with this id is already active.'));
+  const startRequest = (entry) => {
+    if (entry.controller.signal.aborted) {
+      if (entry.hasId && activeRequests.get(entry.id)?.controller === entry.controller) activeRequests.delete(entry.id);
       return;
     }
-    if (hasId && activeRequests.size >= MAX_IN_FLIGHT_REQUESTS) {
-      void enqueueResponse(protocolError(requestId, -32000, 'Too many active requests.'));
-      return;
-    }
-    const controller = new AbortController();
-    if (hasId) activeRequests.set(requestId, { controller });
+    inFlightRequests += 1;
     let task;
     task = (async () => {
       let response;
       try {
         response = await raceAbort(
-          Promise.resolve().then(() => rpc(message, directLoopbackGet, { signal: controller.signal, timeoutMs: 10_000 })),
-          controller.signal,
+          Promise.resolve().then(() => rpc(entry.message, directLoopbackGet, { signal: entry.controller.signal, timeoutMs: 10_000 })),
+          entry.controller.signal,
         );
       } catch {
-        if (!controller.signal.aborted && outputOpen) response = protocolError(hasId ? requestId : null, -32603, 'Internal error.');
+        if (!entry.controller.signal.aborted && outputOpen) response = protocolError(entry.hasId ? entry.id : null, -32603, 'Internal error.');
       }
-      if (response && !controller.signal.aborted && outputOpen) await enqueueResponse(response);
+      if (response && !entry.controller.signal.aborted && outputOpen) await enqueueResponse(response, entry.controller.signal);
     })().finally(() => {
-      if (hasId && activeRequests.get(requestId)?.controller === controller) activeRequests.delete(requestId);
+      inFlightRequests -= 1;
+      if (entry.hasId && activeRequests.get(entry.id)?.controller === entry.controller) activeRequests.delete(entry.id);
       requestTasks.delete(task);
+      pumpPendingRequests();
     });
     requestTasks.add(task);
+  };
+  const pumpPendingRequests = () => {
+    while (outputOpen && inFlightRequests < MAX_IN_FLIGHT_REQUESTS && pendingRequests.length) {
+      const entry = pendingRequests.shift();
+      startRequest(entry);
+    }
+  };
+  const dispatch = (message) => {
+    const hasId = message && typeof message === 'object' && Object.hasOwn(message, 'id') && validRequestId(message.id);
+    const requestId = hasId ? message.id : undefined;
+    if (hasId && activeRequests.has(requestId)) {
+      return enqueueResponse(protocolError(requestId, -32600, 'A request with this id is already active.'));
+    }
+    if (inFlightRequests >= MAX_IN_FLIGHT_REQUESTS && pendingRequests.length >= MAX_PENDING_REQUESTS) {
+      return hasId ? enqueueResponse(protocolError(requestId, -32000, 'Too many queued requests.')) : undefined;
+    }
+    const controller = new AbortController();
+    const entry = { message, hasId, id: requestId, controller };
+    if (hasId) activeRequests.set(requestId, entry);
+    if (inFlightRequests >= MAX_IN_FLIGHT_REQUESTS) {
+      pendingRequests.push(entry);
+      return;
+    }
+    startRequest(entry);
   };
   output.on('error', stopOnOutputFailure);
   output.once('close', stopOnOutputFailure);
@@ -740,9 +768,13 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
           if (message?.method === 'notifications/cancelled' && !Object.hasOwn(message, 'id')) {
             const params = message.params;
             if (message.jsonrpc === '2.0' && params && typeof params === 'object' && !Array.isArray(params) && validRequestId(params.requestId)) {
-              activeRequests.get(params.requestId)?.controller.abort();
+              const active = activeRequests.get(params.requestId);
+              active?.controller.abort();
+              const pendingIndex = pendingRequests.findIndex((entry) => entry.id === params.requestId);
+              if (pendingIndex !== -1) pendingRequests.splice(pendingIndex, 1);
+              if (active?.controller.signal.aborted) activeRequests.delete(params.requestId);
             }
-          } else dispatch(message);
+          } else await dispatch(message);
         }
         newline = frame.indexOf(0x0a, start);
       }
@@ -753,11 +785,15 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
       }
     }
     abortRequests();
+    pendingRequests.length = 0;
+    activeRequests.clear();
     await Promise.allSettled([...requestTasks]);
   } catch (error) {
     if (outputOpen) throw error;
   } finally {
     abortRequests();
+    pendingRequests.length = 0;
+    activeRequests.clear();
     await Promise.allSettled([...requestTasks]);
     settleQueuedOutput();
     if (outputWorker) await outputWorker;
