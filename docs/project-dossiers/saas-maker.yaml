@@ -704,6 +704,15 @@ deployment:
   deployed: true
   domains:
     - sassmaker.com
+    - calorie-mcp.significanthobbies.com
+    - anime-mcp.significanthobbies.com
+    - hobbies-mcp.significanthobbies.com
+    - learn-mcp.significanthobbies.com
+    - mcp.highsignal.app
+    - papers-mcp.highsignal.app
+    - starboard-mcp.codevetter.com
+    - anchor-mcp.significanthobbies.com
+    - mcp.significanthobbies.com
   primaryUrl: https://sassmaker.com
   domainProbePaths:
     /launchdesk: 200
@@ -720,6 +729,10 @@ deployment:
       kind: worker
       name: saasmaker-dashboard
       sourcePath: saas-maker/apps/cockpit
+    - id: mcp-gateway
+      kind: worker
+      name: fleet-chatgpt-connections
+      sourcePath: saas-maker/apps/mcp
   cloudflare:
     deployments:
       - provider: cloudflare
@@ -920,6 +933,20 @@ deployment:
             transferredFrom: daddyrad
             reason: "Transferred 2026-10-09 from daddyrad after the owner merged the DaddyRad site into ios-landings (PR #43); source now ios-landings sites/daddyrad, deployed with pnpm run deploy:daddyrad. Owner-registered daddy-series umbrella domain; Worker serves the landing on the apex and redirects www to it."
         operationalOwner: saas-maker
+      - provider: cloudflare
+        kind: worker
+        name: fleet-chatgpt-connections
+        method: wrangler-direct
+        state: live
+        attributionReason: SaaS Maker owns the shared MCP gateway. The Reader connection and branded host were removed after owner-approved retirement.
+        verificationHistory:
+          - observedAt: 2026-11-29
+            state: success-production-verified
+            sourceCommit: b8c56ea3c4d5f91967164f3db2f8ec715b9abee6
+            versionId: 9fbffdaa-f097-4497-b2fb-f8334e13cd63
+            trafficPercent: 100
+            evidence: "SaaS Maker PR #410 removed Reader. All ten surviving gateway hosts returned HTTP 200, and the Reader endpoint and protected-resource metadata returned 404 on shared hosts."
+        versionId: 9fbffdaa-f097-4497-b2fb-f8334e13cd63
     resources:
       - provider: cloudflare
         kind: zone
@@ -1081,6 +1108,14 @@ deployment:
             reason: "Transferred 2026-10-09 from daddyrad after the owner merged the DaddyRad site into ios-landings (PR #43); source now ios-landings sites/daddyrad, deployed with pnpm run deploy:daddyrad. Owner-requested catch-all forwarding configured 2026-10-09; Cloudflare dashboard confirms active forwarding to the existing verified owner destination and locked mail DNS records."
         operationalOwner: saas-maker
         scope: project
+      - provider: cloudflare
+        kind: custom-domain
+        name: reader-mcp.significanthobbies.com
+        state: deleted
+        deletedAt: 2026-11-29
+        attributionReason: "SaaS Maker shared gateway custom domain detached by its Reader retirement deployment in PR #410."
+        scope: project
+        operationalOwner: saas-maker
   otherProviders:
     deployments: []
     resources:

@@ -71,8 +71,8 @@ ownerVoice:
 decision:
   classification: Archived
   whySummary: Capture an article or PDF for focused reading and research.
-  currentState: Source and Git history are retained. The Worker still serves read.significanthobbies.com with its D1 user data and Chrome extension untouched.
-  nextDecision: Owner retired it on 2026-11-29 in favour of swe-interview-prep. Stop feature work, releases, growth and Fleet monitoring.
+  currentState: The Worker, dedicated D1 databases and empty R2 bucket were removed. Owner reading data was imported into SWE Interview Prep and private recovery exports were retained.
+  nextDecision: Owner retired Reader on 2026-11-29. Retain its Git history and stop releases and monitoring.
 identity:
   name: Reader
   publicName: Reader
@@ -87,13 +87,13 @@ identity:
   unmetNeed: false
   kind: product
   priority: P2
-  tier: secondary
+  tier: out-of-fleet
   attention: ignored
   lifecycle:
     status: inactive
     resumeCondition: Only explicit reactivation by the owner.
     shareable: false
-  operationalStatus: live
+  operationalStatus: retired
   authenticationModel: public-persistent
   inRegistry: false
 product:
@@ -117,12 +117,12 @@ product:
     - D1
   retainedGitHistory:
     firstCommitAt: 2025-11-16
-    latestCommitAt: 2026-10-14
-    retainedCommitCount: 382
+    latestCommitAt: 2026-10-27
+    retainedCommitCount: 386
     historyCompleteness: complete
     semantics: firstCommitAt and latestCommitAt are dates from the currently retained Git history. They are not incorporation, launch, or retirement dates.
 repository:
-  checkout: reader
+  checkout: ../fleet-archive/reader
   observedRevision: 0e6dca693ff9df1f00e14123829f05ab96c5f065
   githubRepository: Significant-Hobbies/reader
   githubHomepageUrl: https://read.significanthobbies.com
@@ -417,11 +417,10 @@ githubActions:
         lastRun: null
       attention: clear
 deployment:
-  kind: worker
-  deployed: true
-  domains:
-    - read.significanthobbies.com
-  primaryUrl: https://read.significanthobbies.com
+  kind: none
+  deployed: false
+  domains: []
+  primaryUrl: null
   domainProbePaths: {}
   targets: []
   cloudflare:
@@ -430,7 +429,7 @@ deployment:
         kind: worker
         name: reader
         method: wrangler-direct
-        state: live
+        state: deleted
         verification:
           observedAt: 2026-10-23T02:21:01.727049+00:00
           exactMainCi: 39888245323
@@ -470,46 +469,56 @@ deployment:
             state: success-production-verified
             scope: Inbox loading/recovery release, followed by corrected release instructions
             evidence: "Owner approved PR #92 publication. Main CI 39777846576 attempt 2 and all six deploy gates passed; exact-tag manual publisher 39780051431 succeeded. Independent Wrangler deployment/version readback confirms full SHA at 100% from 2026-10-22T12:39:25.074922Z. Postpublisher actual compiled assets passed pending, populated, empty, failed-read, retry and cached filter revisit at 390/768/1440, with matching 85px first-row geometry, no overflow, and observed CLS 0.00539/0.00335/0.00112 against unchanged 0.05 target. Synthetic browser fixtures only; owner data unchanged, private-account sync not certified. Strict cold-navigation 300ms remains unmet. Existing Cloudflare Workers Builds also automatically publishes main and uploads PR preview versions; that publisher is separate from the manual GitHub workflow. Documentation-only PR #93 then corrected the formerly inaccurate manual-only release instructions. Exact main CI 39786999421 and all six guards passed; full-SHA manual publisher 39788601569 succeeded. Independent provider readback confirms final full SHA at 100% from 2026-10-22T13:38:52.129284Z. Public root and app returned 200. Live app, LibraryPage and bootstrap CSS SHA-256 bytes match the already-qualified production build, so the earlier live three-width matrix applies to unchanged product assets; the matrix was not repeated for this documentation-only follow-up."
+          - observedAt: 2026-11-29
+            state: deleted-provider-verified
+            deploymentId: 988262bd-b38f-4b70-a787-bf86a368a00a
+            versionId: c610d3c0-b902-4902-97b8-80e42d10cbdf
+            evidence: The pre-deletion deployment served 100% of traffic. Post-deletion Wrangler and hostname probes confirmed that Reader was removed.
         versionId: 0a51c324-66f5-4f98-84de-a043e287c329
+        deletedAt: 2026-11-29
+        attributionReason: Owner-authorized 2026-11-29 retirement. Worker, custom hostname and dedicated resources are verified absent. Recovery exports and provider receipts remain in private Fleet evidence.
     resources:
       - provider: cloudflare
         kind: d1
         name: reader
-        state: active
+        state: deleted
         verification:
           observedAt: 2026-10-02T10:50:29Z
           state: production-preview-identities-verified
           evidence: Exact production version metadata and committed top-level database_id both identify f59f66af-79d1-4c2d-be34-fbdf20ed8da6. fb70ecb4-ff51-413f-9b21-d87456a97a9d is preview_database_id shown by local dry-run. The earlier mismatch was a preview observation; no database substitution or migration occurred.
           productionDatabaseId: f59f66af-79d1-4c2d-be34-fbdf20ed8da6
           previewDatabaseId: fb70ecb4-ff51-413f-9b21-d87456a97a9d
+        deletedAt: 2026-11-29
+        attributionReason: Owner-authorized 2026-11-29 retirement. Worker, custom hostname and dedicated resources are verified absent. Recovery exports and provider receipts remain in private Fleet evidence.
         scope: project
         operationalOwner: reader
-        attributionReason: "Canonical project owner: reader"
       - provider: cloudflare
         kind: d1
         name: reader-preview
-        state: preview-unreferenced
+        state: deleted
+        deletedAt: 2026-11-29
+        attributionReason: Owner-authorized 2026-11-29 retirement. Worker, custom hostname and dedicated resources are verified absent. Recovery exports and provider receipts remain in private Fleet evidence.
         scope: project
         operationalOwner: reader
-        attributionReason: "Canonical project owner: reader"
       - provider: cloudflare
         kind: r2
         name: reader-pdfs
-        state: active
+        state: deleted
+        deletedAt: 2026-11-29
+        attributionReason: Owner-authorized 2026-11-29 retirement. Worker, custom hostname and dedicated resources are verified absent. Recovery exports and provider receipts remain in private Fleet evidence.
         scope: project
         operationalOwner: reader
-        attributionReason: "Canonical project owner: reader"
       - provider: cloudflare
         kind: workers-ai
         name: AI
-        state: active
+        state: removed
+        attributionReason: Reader binding removed with its Worker. The shared provider and Free AI gateway continue under their existing ownership.
         scope: project
         operationalOwner: reader
-        attributionReason: "Canonical project owner: reader"
       - provider: cloudflare
         kind: service-binding
         name: free-ai-gateway
-        state: active
+        state: removed
         binding: FREE_AI
         entrypoint: FleetGateway
         dependencyProject: free-ai
@@ -518,9 +527,26 @@ deployment:
           versionId: d2c61174-d0b0-4d8b-a8c5-4fd24a7f7bf8
           sourceCommit: b5d1275604c820992d2607a842915bbbe942c75a
           state: production-binding-verified
+        attributionReason: Reader binding removed with its Worker. The shared provider and Free AI gateway continue under their existing ownership.
         scope: project
         operationalOwner: reader
-        attributionReason: "Canonical project owner: reader"
+      - provider: cloudflare
+        kind: custom-domain
+        name: read.significanthobbies.com
+        state: deleted
+        deletedAt: 2026-11-29
+        attributionReason: Owner-authorized 2026-11-29 retirement. Worker, custom hostname and dedicated resources are verified absent. Recovery exports and provider receipts remain in private Fleet evidence.
+        scope: project
+        operationalOwner: reader
+      - provider: cloudflare
+        kind: durable-object
+        name: NeuronBudgetDO
+        state: removed
+        binding: NEURON_BUDGET
+        dependencyProject: free-ai
+        attributionReason: Only Reader’s binding to Free AI’s NeuronBudgetDO was removed. The namespace belongs to Free AI.
+        scope: project
+        operationalOwner: reader
   otherProviders:
     deployments: []
     resources: []
@@ -530,7 +556,7 @@ sharing:
   ready: false
   verifiedAt: 2026-09-09
   reason: "Source 90bc39768fcb773f91ecde87549aa3e5a4b3cb51 is deployed at 100% as Worker f5e1f86a-a051-4bc1-a6a2-cd91af8b2be9 after CI34273051317, Docs34273051412 and Deploy34273454449. Independent concurrent notes merge atomically; conflicting same-note edits retain the draft with 409. Seven synthetic-account browser/handler cases cover board editing, save retry, reload and isolation. Fresh September 9 ordinary 390px guest URL-import flow reaches Google's normal credential entry without redirect_uri_mismatch; no credentials or article/PDF writes occurred. Completed Google callback/session and real-account cloud URL/PDF import, reading, annotation, reopen and account recovery remain unqualified under #55. Synthetic account checks and guest handoff do not establish that journey. Concurrent board-document and AI-conversation merging are outside the note-merge guarantee."
-  changelogUrl: https://read.significanthobbies.com/changelog
+  changelogUrl: null
   roadmapUrl: https://github.com/Significant-Hobbies/reader/issues
   geoIdentity:
     id: reader
@@ -555,4 +581,7 @@ notes:
   catalog: |-
     D1 reader is authoritative.
     2026-10-09 owner decision: retain Reader. The owner wants to use it but is not currently using it; investigate the actual reading-use obstacle before expanding features.
-  infrastructure: " 2026-10-05: Reader PR #74 source 963e0ead536752831574ce44795dc847f6731edb is live at 100% as version 2f582008-9406-432a-a110-ccd9cbe1a433; see known-closure-runs/reader70-release.json."
+    2026-11-29 owner decision: retire Reader in favour of SWE Interview Prep. Owner data was imported and private backups were retained. The production Worker and its dedicated Cloudflare resources were deleted.
+  infrastructure: |2-
+     2026-10-05: Reader PR #74 source 963e0ead536752831574ce44795dc847f6731edb is live at 100% as version 2f582008-9406-432a-a110-ccd9cbe1a433; see known-closure-runs/reader70-release.json.
+    Owner-authorized 2026-11-29 retirement. Worker, custom hostname and dedicated resources are verified absent. Recovery exports and provider receipts remain in private Fleet evidence. Reader had no dedicated KV namespace. The Worker asset bundle was removed with the Worker.
