@@ -6,7 +6,9 @@ import test from 'node:test';
 import { defaultDomainRatingHistoryPath, DOMAIN_RATING_SCHEMA } from '../lib/domain-rating-collector.mjs';
 import { buildDashboardProjection } from '../lib/dashboard-projection.mjs';
 import { outcomeProjection } from '../lib/dashboard-backend/outcome-projection.mjs';
-import { handleRpcMessage } from '../scripts/mcp-local.mjs';
+import { DashboardStore } from '../lib/dashboard-backend/store.mjs';
+import { createDashboardHandler } from '../lib/dashboard-backend/service.mjs';
+import { refreshMetadataKey } from '../lib/dashboard-backend/evidence-freshness.mjs';
 
 function writeLegacy(root, domains, lastUpdated = undefined) {
   const path = join(root, 'archive/drank/data/fleet-dr.json');
@@ -44,6 +46,31 @@ function fixture(t) {
     repositoryRoot,
     input: { repositoryRoot, workspaceRoot: join(root, 'fleet'), home: root, now: '2026-10-27T12:00:00Z' },
   };
+}
+
+function localMcpHandler(input, store, now = () => input.now) {
+  return createDashboardHandler({
+    store,
+    now,
+    visibilityPortfolio: { eligible: [], scheduleIntent: {} },
+    clarityRegistryProvider: () => ({}),
+    projectionProvider: ({ now: observedAt }) => buildDashboardProjection({ ...input, now: observedAt }),
+  });
+}
+
+async function invokeLocalMcp(handler, query) {
+  const response = {
+    headers: {},
+    setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
+    writeHead(status, headers) {
+      this.status = status;
+      Object.assign(this.headers, Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value])));
+    },
+    end(body) { this.body = body; },
+  };
+  const url = `/v1/metric-runs/site-health-local-mcp-v1?${new URLSearchParams({ tool: 'list_domain_outcomes', limit: '20', offset: '0', ...query })}`;
+  await handler({ url, method: 'GET', headers: { host: '127.0.0.1:4187' }, socket: { remoteAddress: '127.0.0.1' } }, response);
+  return response;
 }
 
 test('uses native Ahrefs history by root and falls back to legacy only for roots without native history', (t) => {
@@ -143,7 +170,7 @@ test('invalid legacy observations remain unmeasured and an absent archive does n
   assert.equal(alpha.signal, null);
 });
 
-test('legacy archive text fallback stays non-measured and is scrubbed through both outcome projections', async (t) => {
+test('legacy archive annotation is scrubbed by the real versioned handler before serialization', async (t) => {
   const { root, input } = fixture(t);
   writeLegacy(root, { 'alpha.example': { history: [] } }, 'private archive annotation');
   const dashboard = buildDashboardProjection(input);
@@ -152,25 +179,76 @@ test('legacy archive text fallback stays non-measured and is scrubbed through bo
   assert.equal(raw.observedAt, 'private archive annotation');
   const ownerOutcome = outcomeProjection(dashboard, 'domains', { now: input.now });
   assert.equal(ownerOutcome.rows.find((row) => row.domain === 'alpha.example').observedAt, 'private archive annotation');
-  const response = await handleRpcMessage({
-    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_domain_outcomes' },
-  }, async () => ({
-    status: 200,
-    headers: {
-      'x-site-health-local-mcp-contract': 'site-health.local-mcp.v1',
-      'x-site-health-projection-persistence': 'disabled',
-    },
-    text: JSON.stringify({
-      family: 'domains', generatedAt: input.now,
-      sourceStatus: { state: 'stale', refreshState: 'unknown', resultCount: 0, observedAt: null },
-      total: 1, offset: 0, limit: 20, nextOffset: null,
-      items: [{ ...ownerOutcome.rows.find((row) => row.domain === 'alpha.example'), observedAt: null, signal: null, status: 'not-measured' }],
-    }),
-  }));
-  const result = response.result.structuredContent;
+  const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
+  t.after(() => store.close());
+  const response = await invokeLocalMcp(localMcpHandler(input, store), { domain: 'alpha.example' });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers['x-site-health-local-mcp-contract'], 'site-health.local-mcp.v1');
+  assert.equal(response.headers['x-site-health-projection-persistence'], 'disabled');
+  assert.equal(response.body.includes('private archive annotation'), false);
+  const result = JSON.parse(response.body);
   const alpha = result.items.find((row) => row.domain === 'alpha.example');
   assert.equal(alpha.status, 'not-measured');
   assert.equal(alpha.observedAt, null);
   assert.equal(result.sourceStatus.resultCount, 0);
-  assert.equal(JSON.stringify(result).includes('private archive annotation'), false);
+  assert.equal(result.sourceStatus.state, 'stale');
+  assert.equal(store.database.prepare('SELECT COUNT(*) AS count FROM projection_checkpoints').get().count, 0);
+});
+
+test('real versioned MCP handler validates rating, future clock, weekly age, and abandoned refresh evidence', async (t) => {
+  const { root, input } = fixture(t);
+  const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
+  t.after(() => store.close());
+  const handler = localMcpHandler(input, store);
+  const nowMs = Date.parse(input.now);
+  const observed = async (history) => {
+    writeLegacy(root, { 'alpha.example': { history } });
+    const response = await invokeLocalMcp(handler, { domain: 'alpha.example' });
+    assert.equal(response.status, 200);
+    return JSON.parse(response.body);
+  };
+
+  const zero = await observed([{ ts: nowMs, dr: 0 }]);
+  assert.equal(zero.items[0].status, 'fresh');
+  assert.equal(zero.items[0].signal.value, 0);
+  assert.equal(zero.sourceStatus.resultCount, 1);
+  assert.equal(zero.sourceStatus.state, 'fresh');
+
+  const invalid = await observed([{ ts: nowMs, dr: 101 }]);
+  assert.equal(invalid.items.length, 0);
+  assert.equal(invalid.total, 0);
+  assert.equal(invalid.sourceStatus.resultCount, 0);
+  assert.equal(invalid.sourceStatus.state, 'stale');
+
+  const future = await observed([
+    { ts: nowMs - 60_000, dr: 42 },
+    { ts: nowMs + 10 * 60_000, dr: 77 },
+  ]);
+  assert.equal(future.items[0].status, 'fresh');
+  assert.equal(future.items[0].signal.value, 42);
+  assert.equal(future.items[0].observedAt, new Date(nowMs - 60_000).toISOString());
+  assert.equal(future.sourceStatus.resultCount, 1);
+
+  const upperBoundary = await observed([{ ts: nowMs, dr: 100 }]);
+  assert.equal(upperBoundary.items[0].status, 'fresh');
+  assert.equal(upperBoundary.items[0].signal.value, 100);
+
+  const weeklyBoundary = await observed([{ ts: nowMs - 7 * 86_400_000, dr: 31 }]);
+  assert.equal(weeklyBoundary.items[0].status, 'fresh');
+  assert.equal(weeklyBoundary.sourceStatus.state, 'fresh');
+  const stale = await observed([{ ts: nowMs - 8 * 86_400_000, dr: 31 }]);
+  assert.equal(stale.items[0].status, 'stale');
+  assert.equal(stale.sourceStatus.state, 'stale');
+
+  store.setMetadata(refreshMetadataKey('drank'), {
+    state: 'running',
+    lastAttemptAt: new Date(nowMs - 11 * 60 * 60_000).toISOString(),
+    lastSuccessAt: null,
+    finishedAt: null,
+  }, { now: input.now });
+  const abandoned = await observed([{ ts: nowMs, dr: 24 }]);
+  assert.equal(abandoned.sourceStatus.refreshState, 'failed');
+  assert.equal(abandoned.sourceStatus.refreshFailureCode, 'REFRESH_ABANDONED');
+  assert.equal(store.getMetadata(refreshMetadataKey('drank')).value.state, 'running');
+  assert.equal(store.database.prepare('SELECT COUNT(*) AS count FROM projection_checkpoints').get().count, 0);
 });

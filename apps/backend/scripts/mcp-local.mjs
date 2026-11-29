@@ -347,6 +347,7 @@ async function executeTool(name, input, getImpl = directLoopbackGet) {
       sourceStatus: {
         state: ['fresh', 'stale'].includes(payload.sourceStatus?.state) ? payload.sourceStatus.state : 'unknown',
         refreshState: ['running', 'succeeded', 'failed', 'unavailable'].includes(payload.sourceStatus?.refreshState) ? payload.sourceStatus.refreshState : 'unknown',
+        ...(payload.sourceStatus?.refreshFailureCode === 'REFRESH_ABANDONED' ? { refreshFailureCode: 'REFRESH_ABANDONED' } : {}),
         cadence: string(payload.sourceStatus?.cadence, 40),
         observedAt: timestamp(payload.sourceStatus?.observedAt),
         refreshLastSuccessAt: timestamp(payload.sourceStatus?.refreshLastSuccessAt),
@@ -401,67 +402,108 @@ export async function handleRpcMessage(message, getImpl = directLoopbackGet) {
   return { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found.' } };
 }
 
-async function writeLine(output, value) {
-  if (output.destroyed || output.writable === false) return false;
-  try {
-    if (!output.write(`${JSON.stringify(value)}\n`)) {
-      await new Promise((resolve) => {
-        const cleanup = () => {
-          output.removeListener('drain', onDrain);
-          output.removeListener('close', onClose);
-          output.removeListener('error', onError);
-        };
-        const finish = (writable) => { cleanup(); resolve(writable); };
-        const onDrain = () => finish(true);
-        const onClose = () => finish(false);
-        const onError = () => finish(false);
-        output.once('drain', onDrain);
-        output.once('close', onClose);
-        output.once('error', onError);
-      });
+async function writeLine(output, value, isOpen = () => true) {
+  if (!isOpen() || output.destroyed || output.writable === false) return false;
+  return new Promise((resolve) => {
+    let settled = false;
+    let returned = false;
+    let writeDone = false;
+    let drainDone = false;
+    let errorTimer;
+    const cleanup = () => {
+      output.removeListener('drain', onDrain);
+      output.removeListener('close', onClose);
+      output.removeListener('error', onError);
+      if (errorTimer) clearImmediate(errorTimer);
+    };
+    const finish = (success) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(success && isOpen() && !output.destroyed && output.writable !== false);
+    };
+    const complete = () => { if (returned && writeDone && drainDone) finish(true); };
+    const onDrain = () => { drainDone = true; complete(); };
+    const onClose = () => finish(false);
+    const onError = () => finish(false);
+    const onWrite = (error) => {
+      if (error) {
+        // Node may emit the corresponding error event on the next tick.
+        errorTimer = setImmediate(() => finish(false));
+        return;
+      }
+      writeDone = true;
+      complete();
+    };
+    output.once('close', onClose);
+    output.once('error', onError);
+    try {
+      const accepted = output.write(`${JSON.stringify(value)}\n`, onWrite);
+      returned = true;
+      drainDone = accepted;
+      if (!accepted) output.once('drain', onDrain);
+      complete();
+    } catch {
+      finish(false);
     }
-  } catch {
-    return false;
-  }
-  return !output.destroyed && output.writable !== false;
+  });
 }
 
 export async function runStdio({ input = process.stdin, output = process.stdout, error = process.stderr, rpc = handleRpcMessage } = {}) {
   let pending = Buffer.alloc(0);
   let discarding = false;
-  for await (const sourceChunk of input) {
-    let chunk = sourceChunk;
-    if (discarding) {
-      const newline = chunk.indexOf(0x0a);
-      if (newline === -1) continue;
-      chunk = chunk.subarray(newline + 1);
-      discarding = false;
-    }
-    const frame = pending.length ? Buffer.concat([pending, chunk]) : chunk;
-    let start = 0;
-    let newline = frame.indexOf(0x0a, start);
-    while (newline !== -1) {
-      const line = frame.subarray(start, newline);
-      start = newline + 1;
-      if (line.length > REQUEST_LINE_BYTES_MAX) {
-        error.write('Site Health MCP discarded an oversized stdio request.\n');
-      } else if (line.length > 0) {
-        let response;
-        try {
-          response = await rpc(JSON.parse(line.toString('utf8')));
-        } catch {
-          response = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error.' } };
-        }
-        if (response && !await writeLine(output, response)) return;
+  let outputOpen = !output.destroyed && output.writable !== false;
+  let reportedOversize = false;
+  const stopOnOutputFailure = () => {
+    outputOpen = false;
+    if (!input.destroyed && typeof input.destroy === 'function') input.destroy();
+  };
+  const reportOversize = () => {
+    if (reportedOversize) return;
+    reportedOversize = true;
+    if (error.destroyed || error.writable === false) return;
+    try { error.write('Site Health MCP discarded oversized stdio requests.\n'); } catch { /* diagnostics are best effort */ }
+  };
+  output.on('error', stopOnOutputFailure);
+  output.once('close', stopOnOutputFailure);
+  try {
+    for await (const sourceChunk of input) {
+      let chunk = sourceChunk;
+      if (discarding) {
+        const newline = chunk.indexOf(0x0a);
+        if (newline === -1) continue;
+        chunk = chunk.subarray(newline + 1);
+        discarding = false;
       }
-      newline = frame.indexOf(0x0a, start);
+      const frame = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+      let start = 0;
+      let newline = frame.indexOf(0x0a, start);
+      while (newline !== -1) {
+        const line = frame.subarray(start, newline);
+        start = newline + 1;
+        if (line.length > REQUEST_LINE_BYTES_MAX) {
+          reportOversize();
+        } else if (line.length > 0) {
+          let response;
+          try {
+            response = await rpc(JSON.parse(line.toString('utf8')));
+          } catch {
+            response = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error.' } };
+          }
+          if (response && !await writeLine(output, response, () => outputOpen)) return;
+        }
+        newline = frame.indexOf(0x0a, start);
+      }
+      pending = frame.subarray(start);
+      if (pending.length > REQUEST_LINE_BYTES_MAX) {
+        pending = Buffer.alloc(0);
+        discarding = true;
+        reportOversize();
+      }
     }
-    pending = frame.subarray(start);
-    if (pending.length > REQUEST_LINE_BYTES_MAX) {
-      pending = Buffer.alloc(0);
-      discarding = true;
-      error.write('Site Health MCP discarded an oversized stdio request.\n');
-    }
+  } finally {
+    output.removeListener('error', stopOnOutputFailure);
+    output.removeListener('close', stopOnOutputFailure);
   }
 }
 

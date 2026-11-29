@@ -308,6 +308,41 @@ test('stdio waits for output drain before processing the next request', async ()
   assert.deepEqual(Object.fromEntries(['drain', 'close', 'error'].map((event) => [event, output.listenerCount(event)])), baseline);
 });
 
+test('stdio coalesces oversized frame diagnostics while stderr is backpressured', async () => {
+  const input = new PassThrough();
+  const diagnostics = [];
+  const callbacks = [];
+  const errors = new Writable({
+    highWaterMark: 1,
+    write(chunk, _encoding, callback) { diagnostics.push(chunk.toString()); callbacks.push(callback); },
+  });
+  let stdout = '';
+  const output = new PassThrough();
+  output.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+  const served = runStdio({ input, output, error: errors });
+  const ping = JSON.stringify({ jsonrpc: '2.0', id: 29, method: 'ping' });
+  input.end(`${'x'.repeat(1024 * 1024 + 1)}\n${ping}\n${'y'.repeat(1024 * 1024 + 1)}\n${ping}\n`);
+  await served;
+  assert.equal(diagnostics.length, 1);
+  assert.deepEqual(stdout.trim().split('\n').map((line) => JSON.parse(line).id), [29, 29]);
+  for (const callback of callbacks) callback();
+  errors.end();
+});
+
+test('stdio contains delayed stdout EPIPE and removes transport listeners', async () => {
+  const input = new PassThrough();
+  const output = new Writable({
+    highWaterMark: 64 * 1024,
+    write(_chunk, _encoding, callback) { setImmediate(() => callback(Object.assign(new Error('pipe closed'), { code: 'EPIPE' }))); },
+  });
+  output.on('error', () => {});
+  const baseline = Object.fromEntries(['close', 'error'].map((event) => [event, output.listenerCount(event)]));
+  const served = runStdio({ input, output });
+  input.end(`${JSON.stringify({ jsonrpc: '2.0', id: 30, method: 'ping' })}\n`);
+  await served;
+  assert.deepEqual(Object.fromEntries(['close', 'error'].map((event) => [event, output.listenerCount(event)])), baseline);
+});
+
 test('all versioned MCP reads advertise the compact contract and leave checkpoints untouched', async (t) => {
   const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
   t.after(() => store.close());
@@ -480,6 +515,35 @@ test('older dashboard backends fail the single versioned read before any project
   assert.equal(response.result.isError, true);
   assert.match(response.result.content[0].text, /Restart Site Health/u);
   assert.deepEqual(calls, [MCP_ROUTE]);
+});
+
+test('prototype-named operation queries are rejected as invalid input', async (t) => {
+  const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
+  t.after(() => store.close());
+  const handler = createDashboardHandler({ store, visibilityPortfolio: { eligible: [], scheduleIntent: {} } });
+  for (const tool of ['constructor', 'toString', '__proto__', 'unknown']) {
+    const response = await invokeDashboard(handler, `${MCP_ROUTE}?tool=${encodeURIComponent(tool)}`);
+    assert.equal(response.status, 400, tool);
+  }
+});
+
+test('legacy non-persisting header no longer changes ordinary readiness response semantics', async (t) => {
+  const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
+  t.after(() => store.close());
+  const handler = createDashboardHandler({
+    store,
+    visibilityPortfolio: { eligible: [], scheduleIntent: {} },
+    projectionProvider: ({ now }) => ({ generatedAt: now, outcomes: { domains: [], search: [], performance: [], seoAudit: [], geoAwareness: [], aiAwareness: [] } }),
+  });
+  const response = {
+    headers: {},
+    setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
+    writeHead(status, headers) { this.status = status; Object.assign(this.headers, Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]))); },
+    end(body) { this.body = body; },
+  };
+  await handler({ url: '/v1/readiness', method: 'GET', headers: { host: '127.0.0.1:4187', 'x-site-health-read-mode': 'non-persisting-v1' }, socket: { remoteAddress: '127.0.0.1' } }, response);
+  assert.equal(response.status, 200);
+  assert.equal('x-site-health-projection-persistence' in response.headers, false);
 });
 
 test('readiness lists cap page size and HTTP response bytes', async () => {

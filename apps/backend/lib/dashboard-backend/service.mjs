@@ -5,6 +5,8 @@ import { buildDashboardProjection } from '../dashboard-projection.mjs';
 import { createMetricRunController } from './metric-runs.mjs';
 import { outcomeProjection, OUTCOME_SOURCES } from './outcome-projection.mjs';
 import {
+  ABANDONED_RUN_FAILURE,
+  isAbandonedRefreshReceipt,
   buildEvidenceEnvelope,
   readRefreshReceipt,
   recordRefreshReceipt,
@@ -21,6 +23,7 @@ import { createAppStoreRoutes } from '../app-store/routes.mjs';
 import { createBrandEvidenceRoutes } from '../brand-evidence/routes.mjs';
 
 import { buildReadinessProjection, readinessObservations, saveReadiness } from './readiness.mjs';
+import { qualifyObservation } from './measurement-contract.mjs';
 import { readUiLibraryCoverage, uiLibraryCoverage } from './ui-library-coverage.mjs';
 import { readUiPages } from './ui-library-pages.mjs';
 
@@ -29,7 +32,12 @@ const LOCAL_MCP_ROUTE_ID = 'site-health-local-mcp-v1';
 const LOCAL_MCP_ID = /^[a-z0-9][a-z0-9-]{0,79}$/u;
 const LOCAL_MCP_PAGE_MAX = 50;
 const LOCAL_MCP_OFFSET_MAX = 10_000;
-const LOCAL_MCP_DAY_MS = 24 * 60 * 60 * 1000;
+const LOCAL_MCP_OPERATIONS = new Map([
+  ['list_project_readiness', ['tool', 'query', 'limit', 'offset']],
+  ['get_project_readiness', ['tool', 'project_id']],
+  ['list_project_collections', ['tool', 'project_id', 'limit', 'offset']],
+  ['list_domain_outcomes', ['tool', 'project_id', 'domain', 'limit', 'offset']],
+]);
 
 function localMcpScore(score = {}) {
   const output = {};
@@ -73,23 +81,6 @@ function localMcpCollection(collection) {
   };
 }
 
-function localMcpTimestamp(value) {
-  if (typeof value !== 'string') return null;
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2}))$/u.exec(value);
-  if (!match) return null;
-  const [, year, month, day, hour, minute, second, offsetHour = '00', offsetMinute = '00'] = match;
-  const calendar = new Date(0);
-  calendar.setUTCFullYear(Number(year), Number(month) - 1, Number(day));
-  calendar.setUTCHours(0, 0, 0, 0);
-  if (calendar.getUTCFullYear() !== Number(year) || calendar.getUTCMonth() !== Number(month) - 1
-    || calendar.getUTCDate() !== Number(day) || Number(hour) > 23 || Number(minute) > 59
-    || Number(second) > 59 || Number(offsetHour) > 23 || Number(offsetMinute) > 59) return null;
-  const time = Date.parse(value);
-  if (!Number.isFinite(time)) return null;
-  const canonical = new Date(time).toISOString();
-  return Number.isFinite(Date.parse(canonical)) ? canonical : null;
-}
-
 function localMcpDomain(row) {
   const signal = row?.signal && typeof row.signal === 'object' ? row.signal : {};
   return {
@@ -120,12 +111,7 @@ function localMcpPage(items, { limit, offset }, project = (item) => item) {
 
 function localMcpArgs(url) {
   const tool = url.searchParams.get('tool');
-  const allowed = {
-    list_project_readiness: ['tool', 'query', 'limit', 'offset'],
-    get_project_readiness: ['tool', 'project_id'],
-    list_project_collections: ['tool', 'project_id', 'limit', 'offset'],
-    list_domain_outcomes: ['tool', 'project_id', 'domain', 'limit', 'offset'],
-  }[tool];
+  const allowed = LOCAL_MCP_OPERATIONS.get(tool);
   if (!allowed) throw Object.assign(new Error('Unknown local MCP operation.'), { statusCode: 400 });
   if ([...url.searchParams.keys()].some((key) => !allowed.includes(key))
     || [...new Set(url.searchParams.keys())].some((key) => url.searchParams.getAll(key).length > 1)) {
@@ -377,23 +363,69 @@ export function createDashboardHandler({
       const filtered = outcome.rows
         .filter((row) => !args.projectId || row?.projects?.some((project) => project?.projectId === args.projectId))
         .filter((row) => !normalizedDomain || String(row?.domain ?? '').toLocaleLowerCase() === normalizedDomain);
-      const measured = filtered.filter((row) => row?.status !== 'not-measured'
-        && localMcpTimestamp(row?.observedAt) !== null
-        && Date.parse(localMcpTimestamp(row.observedAt)) <= Date.parse(at) + 5 * 60_000);
-      const latest = measured.map((row) => row.observedAt).sort((left, right) => Date.parse(right) - Date.parse(left))[0] ?? null;
-      const fresh = latest !== null && Date.parse(at) - Date.parse(latest) <= LOCAL_MCP_DAY_MS * 7;
-      const visibleRows = filtered.filter((row) => row?.status === 'not-measured'
-        || (localMcpTimestamp(row?.observedAt) !== null && Date.parse(localMcpTimestamp(row.observedAt)) <= Date.parse(at) + 5 * 60_000));
-      const page = localMcpPage(visibleRows, args, (row) => row?.status === 'not-measured'
-        ? localMcpDomain({ ...row, observedAt: null, signal: null })
-        : localMcpDomain(row));
+      const qualifiedRows = filtered.map((row) => {
+        const sourceSignal = row?.signal && typeof row.signal === 'object' ? row.signal : null;
+        const rawSamples = Array.isArray(sourceSignal?.series) && sourceSignal.series.length
+          ? sourceSignal.series
+          : sourceSignal && sourceSignal.value !== null && sourceSignal.value !== undefined
+            ? [{ observedAt: sourceSignal.observedAt, value: sourceSignal.value }]
+            : [];
+        const samples = rawSamples.map((sample) => qualifyObservation({
+          source: 'domains', unit: 'DR /100', value: sample?.value, observedAt: sample?.observedAt,
+        }, at)).filter((sample) => ['current', 'stale'].includes(sample.measurement.state))
+          .sort((left, right) => Date.parse(left.observedAt) - Date.parse(right.observedAt));
+        const latest = samples.at(-1) ?? null;
+        if (!latest) {
+          const notMeasured = row?.status === 'not-measured' && rawSamples.length === 0;
+          return {
+            measured: false,
+            observedAt: null,
+            sortAt: Number.NEGATIVE_INFINITY,
+            sourceState: notMeasured ? 'not-measured' : 'invalid',
+            row: localMcpDomain({
+              ...row,
+              status: notMeasured ? 'not-measured' : 'invalid',
+              observedAt: null,
+              signal: sourceSignal ? { ...sourceSignal, value: null, observedAt: null, series: [] } : null,
+            }),
+          };
+        }
+        const status = latest.measurement.state === 'current' ? 'fresh' : 'stale';
+        const observation = latest.observedAt;
+        return {
+          measured: true,
+          observedAt: observation,
+          sortAt: Date.parse(observation),
+          sourceState: status,
+          row: localMcpDomain({
+            ...row,
+            status,
+            observedAt: observation,
+            signal: {
+              label: sourceSignal?.label ?? null,
+              value: latest.value,
+              observedAt: observation,
+              series: samples.map((sample) => ({ observedAt: sample.observedAt, value: sample.value })),
+            },
+          }),
+        };
+      });
+      const measured = qualifiedRows.filter((entry) => entry.measured);
+      const latestMeasurement = measured.reduce((latest, entry) => !latest || entry.sortAt > latest.sortAt ? entry : latest, null);
+      const visibleRows = qualifiedRows
+        .filter((entry) => entry.measured || entry.sourceState === 'not-measured')
+        .sort((left, right) => left.sortAt - right.sortAt)
+        .map((entry) => entry.row);
+      const page = localMcpPage(visibleRows, args);
+      const abandoned = isAbandonedRefreshReceipt(receipt, at);
       data = {
         family: 'domains', generatedAt: at,
         sourceStatus: {
-          state: fresh ? 'fresh' : 'stale',
-          refreshState: ['running', 'succeeded', 'failed', 'unavailable'].includes(receipt?.state) ? receipt.state : 'unknown',
+          state: latestMeasurement?.sourceState === 'fresh' ? 'fresh' : 'stale',
+          refreshState: abandoned ? 'failed' : ['running', 'succeeded', 'failed', 'unavailable'].includes(receipt?.state) ? receipt.state : 'unknown',
+          ...(abandoned ? { refreshFailureCode: ABANDONED_RUN_FAILURE.code } : {}),
           cadence: outcome.source?.cadence ?? 'weekly',
-          observedAt: latest,
+          observedAt: latestMeasurement?.observedAt ?? null,
           refreshLastSuccessAt: typeof receipt?.lastSuccessAt === 'string' ? receipt.lastSuccessAt.slice(0, 40) : null,
           resultCount: measured.length,
         },
@@ -539,9 +571,7 @@ export function createDashboardHandler({
         if (await appStoreRoutes.handle(url, method, request, response, { json, readBody })) return;
         return json(response, 404, { error: 'route not found' });
       }
-      const nonPersistingRead = request.headers['x-site-health-read-mode'] === 'non-persisting-v1';
-      if (nonPersistingRead) response.setHeader('x-site-health-projection-persistence', 'disabled');
-      const projections = readCurrentProjections({ persistCheckpoint: !nonPersistingRead });
+      const projections = readCurrentProjections();
       if (method === 'GET' && await handleProjectionReadRoutes(url, projections, response)) return;
       if (method === 'GET' && brandEvidenceRoutes.read(url, store.projects ?? [], response, json)) return;
 
