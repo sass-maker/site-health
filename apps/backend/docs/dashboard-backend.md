@@ -141,6 +141,25 @@ The service binds to `127.0.0.1:4187`. The web app proxies it under
 unless an owner token or the trusted local loopback boundary is configured.
 The service has no public-host, Cloudflare Tunnel, or Cloudflare Access mode.
 
+## Local MCP
+
+The read-only stdio adapter can be launched from the repository root with
+`pnpm --silent mcp:local`. It lists or looks up readiness summaries, project
+collections, and domain outcomes. It connects directly to `127.0.0.1:4187`
+using Node's HTTP client, with no proxy or credential handling. The adapter
+projects explicit fields and bounds result pages, history, request frames, and
+response bytes; owner notes, detailed evidence, paths, and provenance are
+omitted.
+
+Before a projection read, the MCP adapter checks `/health` for the
+`x-site-health-projection-persistence: disabled` capability. This health check
+does not rebuild projections. MCP projection reads then send
+`x-site-health-read-mode: non-persisting-v1`, and the backend uses its explicit
+non-persisting store path. The adapter fails closed before the projection GET
+when an older backend omits the health capability. Restart the local backend
+after updating Site Health so MCP reads do not write owner projection
+checkpoints.
+
 Collectors retain bounded scalar summaries and public provider pointers. They
 do not copy credentials, raw provider responses, prompts, transcripts, private
 payloads, or feedback submissions. The one deliberate exception is the private brand-evidence

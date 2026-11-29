@@ -1,22 +1,29 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { handleRpcMessage } from '../scripts/mcp-local.mjs';
+import { directLoopbackGet, handleRpcMessage, runStdio } from '../scripts/mcp-local.mjs';
+import { createDashboardHandler } from '../lib/dashboard-backend/service.mjs';
+import { DashboardStore } from '../lib/dashboard-backend/store.mjs';
 
 const serverPath = fileURLToPath(new URL('../scripts/mcp-local.mjs', import.meta.url));
 
 function fixtureFetch(payloadByPath, calls = []) {
-  return async (url, init) => {
-    calls.push({ url: String(url), init });
+  return async (url) => {
+    calls.push({ url: String(url), options: { hostname: '127.0.0.1', port: 4187, method: 'GET', agent: false, headers: { accept: 'application/json', 'x-site-health-read-mode': 'non-persisting-v1' } } });
     const payload = payloadByPath[new URL(url).pathname];
-    return Response.json(payload ?? {});
+    return { status: 200, headers: { 'x-site-health-projection-persistence': 'disabled' }, text: JSON.stringify(payload ?? {}) };
   };
 }
 
-test('stdio transport performs the MCP handshake and lists read-only tools', async (t) => {
-  const child = spawn(process.execPath, [serverPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+test('stdio transport performs the MCP handshake and lists read-only tools via the documented launch command', async (t) => {
+  const child = spawn('pnpm', ['--silent', 'mcp:local'], {
+    cwd: fileURLToPath(new URL('../../../', import.meta.url)),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
   t.after(() => child.kill());
   let buffered = '';
   const messages = new Map();
@@ -51,6 +58,7 @@ test('stdio transport performs the MCP handshake and lists read-only tools', asy
     'get_project_readiness', 'list_domain_outcomes', 'list_project_collections', 'list_project_readiness',
   ]);
   assert.ok(listed.result.tools.every((tool) => tool.annotations.readOnlyHint === true));
+  assert.equal(buffered, '');
   const exited = once(child, 'exit');
   child.stdin.end();
   await exited;
@@ -84,10 +92,13 @@ test('project readiness lookup returns allowlisted aggregates over credential-fr
   assert.equal('evidence' in project, false);
   assert.equal('coverageGaps' in project, false);
   assert.equal(JSON.stringify(project).includes('private'), false);
-  assert.deepEqual(calls.map((call) => call.url), ['http://127.0.0.1:4187/v1/readiness']);
-  assert.equal(calls[0].init.method, 'GET');
-  assert.equal(calls[0].init.redirect, 'error');
-  assert.deepEqual(calls[0].init.headers, { accept: 'application/json' });
+  assert.deepEqual(calls.map((call) => call.url), ['http://127.0.0.1:4187/health', 'http://127.0.0.1:4187/v1/readiness']);
+  assert.equal(calls[1].options.method, 'GET');
+  assert.equal(calls[1].options.hostname, '127.0.0.1');
+  assert.equal(calls[1].options.port, 4187);
+  assert.equal(calls[1].options.agent, false);
+  assert.deepEqual(calls[1].options.headers, { accept: 'application/json', 'x-site-health-read-mode': 'non-persisting-v1' });
+  assert.deepEqual(JSON.parse(response.result.content[0].text), response.result.structuredContent);
 });
 
 test('domain outcomes omit provenance and bound result rows and history', async () => {
@@ -121,16 +132,184 @@ test('domain outcomes omit provenance and bound result rows and history', async 
 test('project collections expose only bounded canonical identifiers', async () => {
   const response = await handleRpcMessage({
     jsonrpc: '2.0', id: 11, method: 'tools/call',
-    params: { name: 'list_project_collections', arguments: { project_id: 'site-health', limit: 1 } },
-  }, fixtureFetch({ '/v1/project-collections': [{
-    id: 'fleet', name: 'Fleet', rootDomain: 'sassmaker.com', priority: 'P1',
-    projectIds: ['site-health', 'saas-maker'], description: 'omitted', path: '/private/path',
-  }] }));
-  assert.deepEqual(response.result.structuredContent.items, [{
+    params: { name: 'list_project_collections', arguments: { project_id: 'site-health', limit: 3 } },
+  }, fixtureFetch({ '/v1/project-collections': [
+    { id: 'fleet', name: 'Fleet', rootDomain: 'sassmaker.com', priority: 'P1', projectIds: ['site-health', 'saas-maker'], description: 'omitted', path: '/private/path' },
+    { id: 'p3', name: 'P3 collection', priority: 'P3', projectIds: ['site-health'] },
+    { id: 'p4', name: 'P4 collection', priority: 'P4', projectIds: ['site-health'] },
+  ] }));
+  assert.deepEqual(response.result.structuredContent.items[0], {
     id: 'fleet', name: 'Fleet', rootDomain: 'sassmaker.com', priority: 'P1',
     projectIds: ['site-health', 'saas-maker'],
-  }]);
+  });
+  assert.deepEqual(response.result.structuredContent.items.slice(1).map(({ priority }) => priority), ['P3', 'P4']);
   assert.equal(JSON.stringify(response.result.structuredContent).includes('/private/path'), false);
+});
+
+test('projection dates are normalized and missing measurements stay explicit', async () => {
+  const response = await handleRpcMessage({
+    jsonrpc: '2.0', id: 16, method: 'tools/call', params: { name: 'list_domain_outcomes' },
+  }, fixtureFetch({ '/v1/outcomes/domains': {
+    generatedAt: '2026-02-31T00:00:00.000Z',
+    source: { state: 'fresh', resultCount: 9, observedAt: 'opaque source field' },
+    rows: [{ domain: 'archive.example', status: 'not-measured', observedAt: 'untrusted legacy archive text', signal: { observedAt: 'not-a-date', value: null } }],
+  } }));
+  const result = response.result.structuredContent;
+  assert.equal(result.generatedAt, null);
+  assert.equal(result.sourceStatus.observedAt, null);
+  assert.equal(result.sourceStatus.resultCount, 0);
+  assert.equal(result.items[0].status, 'not-measured');
+  assert.equal(result.items[0].observedAt, null);
+  assert.equal(result.items[0].signal.observedAt, null);
+  assert.deepEqual(JSON.parse(response.result.content[0].text), result);
+});
+
+test('invalid tool arguments are bounded and unknown tool names use JSON-RPC invalid params', async () => {
+  const invalid = await handleRpcMessage({
+    jsonrpc: '2.0', id: 17, method: 'tools/call', params: { name: 'list_project_readiness', arguments: { '': 1, ['x'.repeat(1200)]: 2 } },
+  }, fixtureFetch({}));
+  assert.equal(invalid.result.isError, true);
+  assert.ok(invalid.result.content[0].text.length < 100);
+  const unknown = await handleRpcMessage({
+    jsonrpc: '2.0', id: 18, method: 'tools/call', params: { name: 'not_a_tool' },
+  });
+  assert.equal(unknown.error.code, -32602);
+  assert.equal('result' in unknown, false);
+});
+
+test('initialization negotiates only the implemented protocol version', async () => {
+  const supported = await handleRpcMessage({ jsonrpc: '2.0', id: 19, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+  const unsupported = await handleRpcMessage({ jsonrpc: '2.0', id: 20, method: 'initialize', params: { protocolVersion: '2099-01-01' } });
+  assert.equal(supported.result.protocolVersion, '2025-06-18');
+  assert.equal(unsupported.result.protocolVersion, '2025-06-18');
+});
+
+test('direct transport pins the socket destination even when proxy variables are inherited', async () => {
+  const original = Object.fromEntries(['HTTP_PROXY', 'HTTPS_PROXY', 'NODE_USE_ENV_PROXY'].map((key) => [key, process.env[key]]));
+  process.env.HTTP_PROXY = 'http://127.0.0.1:49999';
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:49999';
+  process.env.NODE_USE_ENV_PROXY = '1';
+  let options;
+  const response = new EventEmitter();
+  response.statusCode = 200;
+  response.headers = {};
+  const request = new EventEmitter();
+  request.setTimeout = () => {};
+  request.end = () => { queueMicrotask(() => { response.emit('end'); }); };
+  request.destroy = (error) => request.emit('error', error);
+  try {
+    const result = await directLoopbackGet(new URL('http://127.0.0.1:4187/v1/readiness'), (value, callback) => {
+      options = value;
+      queueMicrotask(() => callback(response));
+      return request;
+    });
+    assert.equal(result.status, 200);
+    assert.equal(options.hostname, '127.0.0.1');
+    assert.equal(options.port, 4187);
+    assert.equal(options.agent, false);
+    assert.equal(options.method, 'GET');
+    assert.equal(options.path, '/v1/readiness');
+  } finally {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+});
+
+test('stdio discards an entire oversized frame and recovers on the next frame', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const errors = new PassThrough();
+  let stdout = '';
+  output.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+  const served = runStdio({ input, output, error: errors });
+  const embedded = JSON.stringify({ jsonrpc: '2.0', id: 22, method: 'ping' });
+  const next = JSON.stringify({ jsonrpc: '2.0', id: 23, method: 'ping' });
+  input.end(`${'x'.repeat(1024 * 1024 + 1)}${embedded}\n${next}\n`);
+  await served;
+  assert.deepEqual(stdout.trim().split('\n').map((line) => JSON.parse(line).id), [23]);
+});
+
+test('stdio waits for output drain before processing the next request', async () => {
+  const input = new PassThrough();
+  let writes = 0;
+  const output = new Writable({
+    highWaterMark: 1,
+    write(_chunk, _encoding, callback) {
+      writes += 1;
+      setTimeout(callback, writes === 1 ? 40 : 0);
+    },
+  });
+  let calls = 0;
+  const served = runStdio({ input, output, rpc: async (message) => { calls += 1; return { jsonrpc: '2.0', id: message.id, result: {} }; } });
+  input.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n{"jsonrpc":"2.0","id":2,"method":"ping"}\n');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(calls, 1);
+  input.end();
+  await served;
+  assert.equal(calls, 2);
+});
+
+test('all MCP dashboard GET routes advertise non-persisting reads and leave checkpoints untouched', async (t) => {
+  const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
+  t.after(() => store.close());
+  const handler = createDashboardHandler({
+    store,
+    visibilityPortfolio: { eligible: [], scheduleIntent: {} },
+    clarityRegistryProvider: () => ({}),
+    projectCollectionsProvider: () => [],
+    projectionProvider: ({ now }) => ({
+      generatedAt: now,
+      outcomes: { domains: [], search: [], performance: [], seoAudit: [], geoAwareness: [], aiAwareness: [] },
+    }),
+  });
+  const read = async (path) => {
+    const response = {
+      headers: {},
+      setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
+      writeHead(status, headers) { this.status = status; Object.assign(this.headers, Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]))); },
+      end(body) { this.body = body; },
+    };
+    await handler({
+      url: path, method: 'GET', headers: { host: '127.0.0.1:4187', 'x-site-health-read-mode': 'non-persisting-v1' },
+      socket: { remoteAddress: '127.0.0.1' },
+    }, response);
+    return response;
+  };
+  for (const path of ['/health', '/v1/readiness', '/v1/project-collections', '/v1/outcomes/domains']) {
+    const response = await read(path);
+    assert.equal(response.status, 200, path);
+    assert.equal(response.headers['x-site-health-projection-persistence'], 'disabled', path);
+  }
+  assert.equal(store.database.prepare('SELECT COUNT(*) AS count FROM projection_checkpoints').get().count, 0);
+  assert.equal(store.listEvents().length, 0);
+});
+
+test('non-persisting route mode fails closed if the backend lacks the capability', async () => {
+  let rebuilds = 0;
+  const response = {
+    headers: {},
+    setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
+    writeHead(status, headers) { this.status = status; Object.assign(this.headers, Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]))); },
+    end(body) { this.body = body; },
+  };
+  const handler = createDashboardHandler({
+    store: { projects: [], rebuildProjections() { rebuilds += 1; return {}; } },
+    visibilityPortfolio: { eligible: [], scheduleIntent: {} },
+  });
+  const health = {
+    headers: {},
+    setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
+    writeHead(status, headers) { this.status = status; Object.assign(this.headers, Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]))); },
+    end(body) { this.body = body; },
+  };
+  await handler({ url: '/health', method: 'GET', headers: { 'x-site-health-read-mode': 'non-persisting-v1' } }, health);
+  assert.equal(health.status, 200);
+  assert.equal(health.headers['x-site-health-projection-persistence'], undefined);
+  assert.equal(rebuilds, 0);
+  await handler({ url: '/v1/project-collections', method: 'GET', headers: { host: '127.0.0.1:4187', 'x-site-health-read-mode': 'non-persisting-v1' }, socket: { remoteAddress: '127.0.0.1' } }, response);
+  assert.equal(response.status, 503);
+  assert.equal(rebuilds, 0);
 });
 
 test('invalid bounds and ids fail before any route request', async () => {
@@ -147,6 +326,19 @@ test('invalid bounds and ids fail before any route request', async () => {
   assert.equal(calls.length, 0);
 });
 
+test('older dashboard backends fail the read capability probe before projection routes run', async () => {
+  const calls = [];
+  const response = await handleRpcMessage({
+    jsonrpc: '2.0', id: 24, method: 'tools/call', params: { name: 'list_project_readiness' },
+  }, async (url) => {
+    calls.push(new URL(url).pathname);
+    return { status: 200, headers: {}, text: '{}' };
+  });
+  assert.equal(response.result.isError, true);
+  assert.match(response.result.content[0].text, /Restart Site Health/u);
+  assert.deepEqual(calls, ['/health']);
+});
+
 test('readiness lists cap page size and HTTP response bytes', async () => {
   const projects = Array.from({ length: 75 }, (_, index) => ({ id: `project-${index}`, name: `Project ${index}` }));
   const paged = await handleRpcMessage({
@@ -159,7 +351,11 @@ test('readiness lists cap page size and HTTP response bytes', async () => {
 
   const oversized = await handleRpcMessage({
     jsonrpc: '2.0', id: 15, method: 'tools/call', params: { name: 'list_project_readiness' },
-  }, async () => new Response('x'.repeat(2 * 1024 * 1024 + 1)));
+  }, async (url) => ({
+    status: 200,
+    headers: { 'x-site-health-projection-persistence': 'disabled' },
+    text: new URL(url).pathname === '/health' ? '{}' : 'x'.repeat(2 * 1024 * 1024 + 1),
+  }));
   assert.equal(oversized.result.isError, true);
   assert.match(oversized.result.content[0].text, /2 MiB limit/u);
 });

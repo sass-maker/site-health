@@ -100,8 +100,8 @@ async function readBody(request, maxBytes = MAX_REQUEST_BYTES) {
   }
 }
 
-function projectionFor(store) {
-  return store.rebuildProjections();
+function projectionFor(store, options) {
+  return store.rebuildProjections(options);
 }
 
 export function buildAiVisibilityProjection(projections, portfolio, scheduleActivation = {}) {
@@ -178,10 +178,13 @@ export function createDashboardHandler({
       if (run.state !== 'running') projectionCache = null;
     },
   });
-  const readCurrentProjections = () => {
+  const readCurrentProjections = ({ persistCheckpoint = true } = {}) => {
     try {
       store.projects = projectsProvider();
-      return projectionFor(store);
+      if (!persistCheckpoint && store.supportsNonPersistingProjections !== true) {
+        throw Object.assign(new Error('Non-persisting dashboard projection reads are unavailable.'), { statusCode: 503 });
+      }
+      return projectionFor(store, { persistCheckpoint });
     } catch (error) {
       projectionState = 'unavailable';
       throw error;
@@ -216,8 +219,11 @@ export function createDashboardHandler({
     try { rebuildDashboardProjection(); }
     catch (error) { projectionState = 'unavailable'; console.error(`Dashboard projection prewarm unavailable: ${error.message}`); }
   }
-  const handleEarlyRoutes = (url, method, response) => {
+  const handleEarlyRoutes = (url, method, response, request) => {
     if (method === 'GET' && url.pathname === '/health') {
+      if (request.headers['x-site-health-read-mode'] === 'non-persisting-v1' && store.supportsNonPersistingProjections === true) {
+        response.setHeader('x-site-health-projection-persistence', 'disabled');
+      }
       return json(response, 200, { ok: true, service: 'site-health-backend', database: 'available', projection: projectionState, brandEvidence: 'native-v2' });
     }
     const metricRunMatch = url.pathname.match(/^\/v1\/metric-runs\/([^/]+)$/);
@@ -338,7 +344,7 @@ export function createDashboardHandler({
       if (method === 'GET' && ['/v1/readiness', '/v1/ui-library', '/v1/project-collections'].includes(url.pathname) && !verifiedPrincipal && !loopbackHostAllowed(request)) {
         return json(response, 403, { error: 'Unknown dashboard host' });
       }
-      if (handleEarlyRoutes(url, method, response)) return;
+      if (handleEarlyRoutes(url, method, response, request)) return;
       const browserError = method !== 'GET' ? browserMutationError(request, allowedOrigin) : null;
       if (browserError) return json(response, browserError[0], { error: browserError[1] });
 
@@ -349,7 +355,9 @@ export function createDashboardHandler({
         if (await appStoreRoutes.handle(url, method, request, response, { json, readBody })) return;
         return json(response, 404, { error: 'route not found' });
       }
-      const projections = readCurrentProjections();
+      const nonPersistingRead = request.headers['x-site-health-read-mode'] === 'non-persisting-v1';
+      if (nonPersistingRead) response.setHeader('x-site-health-projection-persistence', 'disabled');
+      const projections = readCurrentProjections({ persistCheckpoint: !nonPersistingRead });
       if (method === 'GET' && await handleProjectionReadRoutes(url, projections, response)) return;
       if (method === 'GET' && brandEvidenceRoutes.read(url, store.projects ?? [], response, json)) return;
 

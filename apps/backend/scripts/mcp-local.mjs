@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { fileURLToPath } from 'node:url';
+import { request as httpRequest } from 'node:http';
+import { once } from 'node:events';
 
 const DASHBOARD_ORIGIN = 'http://127.0.0.1:4187';
 const PAGE_SIZE_MAX = 50;
@@ -70,6 +72,19 @@ function string(value, max = 160) {
   return typeof value === 'string' ? value.slice(0, max) : null;
 }
 
+function timestamp(value) {
+  if (typeof value !== 'string' || value.length > 40) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/u.exec(value);
+  if (!match) return null;
+  const [, year, month, day, hour, minute, second, , offsetHour = '00', offsetMinute = '00'] = match;
+  const calendar = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+  if (calendar.getUTCFullYear() !== Number(year) || calendar.getUTCMonth() !== Number(month) - 1
+    || calendar.getUTCDate() !== Number(day) || Number(hour) > 23 || Number(minute) > 59
+    || Number(second) > 59 || Number(offsetHour) > 23 || Number(offsetMinute) > 59) return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? new Date(time).toISOString() : null;
+}
+
 function finiteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
@@ -107,7 +122,7 @@ function projectSummary(project) {
       : [],
     priority: ['P0', 'P1', 'P2'].includes(project?.priority) ? project.priority : null,
     revision: Number.isSafeInteger(project?.revision) && project.revision >= 0 ? project.revision : null,
-    updatedAt: string(project?.updatedAt, 40),
+    updatedAt: timestamp(project?.updatedAt),
     scores: {
       product: {
         effort: scoreSummary(scores.product?.effort),
@@ -127,7 +142,7 @@ function collectionSummary(collection) {
     id: string(collection?.id, 100),
     name: string(collection?.name, 120),
     rootDomain: string(collection?.rootDomain, 253),
-    priority: ['P0', 'P1', 'P2'].includes(collection?.priority) ? collection.priority : null,
+    priority: ['P0', 'P1', 'P2', 'P3', 'P4'].includes(collection?.priority) ? collection.priority : null,
     projectIds: Array.isArray(collection?.projectIds)
       ? collection.projectIds.filter((id) => typeof id === 'string' && PROJECT_ID.test(id)).slice(0, 40)
       : [],
@@ -136,7 +151,7 @@ function collectionSummary(collection) {
 
 function domainOutcomeSummary(row) {
   const signal = row?.signal && typeof row.signal === 'object' ? row.signal : {};
-  const status = ['fresh', 'stale', 'invalid', 'unavailable', 'retained', 'unknown'].includes(row?.status)
+  const status = ['fresh', 'stale', 'invalid', 'unavailable', 'retained', 'unknown', 'not-measured'].includes(row?.status)
     ? row.status : 'unknown';
   return {
     domain: string(row?.domain, 253),
@@ -148,14 +163,14 @@ function domainOutcomeSummary(row) {
       : [],
     provider: string(row?.provider, 80),
     status,
-    observedAt: string(row?.observedAt, 40),
+    observedAt: timestamp(row?.observedAt),
     signal: {
       label: string(signal.label, 100),
       value: finiteNumber(signal.value),
-      observedAt: string(signal.observedAt, 40),
+      observedAt: timestamp(signal.observedAt),
       series: Array.isArray(signal.series)
         ? signal.series.slice(-12).map((point) => ({
-            observedAt: string(point?.observedAt, 40),
+            observedAt: timestamp(point?.observedAt),
             value: finiteNumber(point?.value),
           }))
         : [],
@@ -163,50 +178,52 @@ function domainOutcomeSummary(row) {
   };
 }
 
-async function readLocal(path, fetchImpl = fetch) {
+export function directLoopbackGet(url, requestImpl = httpRequest) {
+  return new Promise((resolve, reject) => {
+    const request = requestImpl({
+      protocol: 'http:', hostname: '127.0.0.1', port: 4187,
+      path: url.pathname, method: 'GET', agent: false,
+      headers: { accept: 'application/json', 'x-site-health-read-mode': 'non-persisting-v1' },
+    }, (response) => {
+      const chunks = [];
+      let bytes = 0;
+      response.on('error', reject);
+      const declaredBytes = Number(response.headers['content-length']);
+      if (Number.isFinite(declaredBytes) && declaredBytes > RESPONSE_BYTES_MAX) {
+        response.destroy(new Error('Local dashboard response exceeded the 2 MiB limit.'));
+        return;
+      }
+      response.on('data', (chunk) => {
+        bytes += chunk.length;
+        if (bytes > RESPONSE_BYTES_MAX) {
+          response.destroy(new Error('Local dashboard response exceeded the 2 MiB limit.'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    request.setTimeout(5_000, () => request.destroy(new Error('Local dashboard request timed out.')));
+    request.on('error', reject);
+    request.end();
+  });
+}
+
+async function readLocal(path, getImpl = directLoopbackGet) {
   const url = new URL(path, DASHBOARD_ORIGIN);
-  if (url.origin !== DASHBOARD_ORIGIN || !['/v1/readiness', '/v1/project-collections', '/v1/outcomes/domains'].includes(url.pathname)) {
+  if (url.origin !== DASHBOARD_ORIGIN || !['/health', '/v1/readiness', '/v1/project-collections', '/v1/outcomes/domains'].includes(url.pathname)) {
     throw new Error('Unsupported local dashboard route.');
   }
-  const response = await fetchImpl(url, {
-    method: 'GET',
-    headers: { accept: 'application/json' },
-    redirect: 'error',
-    signal: AbortSignal.timeout(5_000),
-  });
-  if (!response.ok) throw new Error(`Local Site Health dashboard returned HTTP ${response.status}.`);
-  const declaredBytes = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declaredBytes) && declaredBytes > RESPONSE_BYTES_MAX) {
-    throw new Error('Local dashboard response exceeded the 2 MiB limit.');
+  const capability = await getImpl(new URL('/health', DASHBOARD_ORIGIN));
+  if (capability.status < 200 || capability.status >= 300
+    || capability.headers?.['x-site-health-projection-persistence'] !== 'disabled') {
+    throw new Error('Local dashboard does not support non-persisting projection reads. Restart Site Health with the current backend.');
   }
-  let text;
-  if (!response.body) {
-    text = '';
-  } else {
-    const reader = response.body.getReader();
-    const chunks = [];
-    let byteCount = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        byteCount += value.byteLength;
-        if (byteCount > RESPONSE_BYTES_MAX) {
-          await reader.cancel();
-          throw new Error('Local dashboard response exceeded the 2 MiB limit.');
-        }
-        chunks.push(value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    const joined = new Uint8Array(byteCount);
-    let offset = 0;
-    for (const chunk of chunks) {
-      joined.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    text = new TextDecoder().decode(joined);
+  const response = await getImpl(url);
+  if (response.status < 200 || response.status >= 300) throw new Error(`Local Site Health dashboard returned HTTP ${response.status}.`);
+  const text = response.text;
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > RESPONSE_BYTES_MAX) {
+    throw new Error('Local dashboard response exceeded the 2 MiB limit.');
   }
   try {
     return JSON.parse(text);
@@ -226,10 +243,10 @@ function page(items, limit, offset) {
   };
 }
 
-function toolReply(title, data) {
-  const count = Array.isArray(data.items) ? data.items.length : null;
+function toolReply(data) {
+  const text = JSON.stringify(data);
   return {
-    content: [{ type: 'text', text: count === null ? title : `${title}: ${count} bounded result${count === 1 ? '' : 's'}.` }],
+    content: [{ type: 'text', text }],
     structuredContent: data,
   };
 }
@@ -244,8 +261,7 @@ function objectArgs(args) {
 }
 
 function rejectUnknownKeys(args, allowed) {
-  const unknown = Object.keys(args).find((key) => !allowed.includes(key));
-  if (unknown) throw inputError(`Unknown argument: ${unknown}.`);
+  if (Object.keys(args).some((key) => !allowed.includes(key))) throw inputError('Tool arguments contain an unsupported field.');
 }
 
 function optionalText(value, name, max, { trim = false } = {}) {
@@ -298,41 +314,41 @@ function validateArgs(name, input) {
   throw inputError('Unknown Site Health tool.');
 }
 
-async function executeTool(name, input, fetchImpl = fetch) {
+async function executeTool(name, input, getImpl = directLoopbackGet) {
   try {
     const args = validateArgs(name, input);
     if (name === 'list_project_readiness') {
-      const payload = await readLocal('/v1/readiness', fetchImpl);
+      const payload = await readLocal('/v1/readiness', getImpl);
       if (!Array.isArray(payload?.projects)) throw new Error('Readiness response did not contain a project list.');
       const needle = (args.query ?? '').toLocaleLowerCase();
       const projects = payload.projects
         .filter((project) => !needle || `${project?.id ?? ''} ${project?.name ?? ''}`.toLocaleLowerCase().includes(needle))
         .map(projectSummary);
-      return toolReply('Project readiness', {
-        generatedAt: string(payload.generatedAt, 40),
+      return toolReply({
+        generatedAt: timestamp(payload.generatedAt),
         ...page(projects, args.limit, args.offset),
       });
     }
     if (name === 'get_project_readiness') {
-      const payload = await readLocal('/v1/readiness', fetchImpl);
+      const payload = await readLocal('/v1/readiness', getImpl);
       if (!Array.isArray(payload?.projects)) throw new Error('Readiness response did not contain a project list.');
       const project = payload.projects.find((item) => item?.id === args.project_id);
-      if (!project) return toolReply('Project not found', { found: false, project_id: args.project_id, generatedAt: string(payload.generatedAt, 40) });
-      return toolReply('Project readiness', {
+      if (!project) return toolReply({ found: false, project_id: args.project_id, generatedAt: timestamp(payload.generatedAt) });
+      return toolReply({
         found: true,
-        generatedAt: string(payload.generatedAt, 40),
+        generatedAt: timestamp(payload.generatedAt),
         project: projectSummary(project),
       });
     }
     if (name === 'list_project_collections') {
-      const payload = await readLocal('/v1/project-collections', fetchImpl);
+      const payload = await readLocal('/v1/project-collections', getImpl);
       if (!Array.isArray(payload)) throw new Error('Project collection response was not an array.');
       const collections = payload
         .filter((item) => !args.project_id || item?.projectIds?.includes(args.project_id))
         .map(collectionSummary);
-      return toolReply('Project collections', page(collections, args.limit, args.offset));
+      return toolReply(page(collections, args.limit, args.offset));
     }
-    const payload = await readLocal('/v1/outcomes/domains', fetchImpl);
+    const payload = await readLocal('/v1/outcomes/domains', getImpl);
     if (!Array.isArray(payload?.rows)) throw new Error('Domain outcome response did not contain rows.');
     const normalizedDomain = args.domain?.toLocaleLowerCase();
     const rows = payload.rows
@@ -340,17 +356,17 @@ async function executeTool(name, input, fetchImpl = fetch) {
       .filter((item) => !normalizedDomain || String(item?.domain ?? '').toLocaleLowerCase() === normalizedDomain)
       .map(domainOutcomeSummary);
     const source = payload.source && typeof payload.source === 'object' ? payload.source : {};
-    return toolReply('Domain outcomes', {
+    return toolReply({
       family: 'domains',
       sourceStatus: {
         state: ['fresh', 'stale', 'refreshing', 'failed', 'unavailable'].includes(source.state) ? source.state : 'unknown',
         cadence: string(source.cadence, 40),
-        observedAt: string(source.observedAt, 40),
-        lastSuccessAt: string(source.lastSuccessAt, 40),
+        observedAt: timestamp(source.observedAt),
+        lastSuccessAt: timestamp(source.lastSuccessAt),
         period: string(source.period, 80),
-        resultCount: finiteNumber(source.resultCount),
+        resultCount: payload.rows.filter((row) => row?.status !== 'not-measured').length,
       },
-      generatedAt: string(payload.generatedAt, 40),
+      generatedAt: timestamp(payload.generatedAt),
       ...page(rows, args.limit, args.offset),
     });
   } catch (error) {
@@ -360,7 +376,7 @@ async function executeTool(name, input, fetchImpl = fetch) {
   }
 }
 
-export async function handleRpcMessage(message, fetchImpl = fetch) {
+export async function handleRpcMessage(message, getImpl = directLoopbackGet) {
   if (!message || typeof message !== 'object' || Array.isArray(message) || message.jsonrpc !== '2.0') {
     return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC request.' } };
   }
@@ -377,7 +393,7 @@ export async function handleRpcMessage(message, fetchImpl = fetch) {
     return {
       jsonrpc: '2.0', id,
       result: {
-        protocolVersion: typeof requested === 'string' ? requested : PROTOCOL_VERSION,
+        protocolVersion: requested === PROTOCOL_VERSION ? requested : PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'site-health-local-operator', version: '0.1.0' },
         instructions: 'Read-only Site Health operator views through fixed local loopback routes. Results contain explicit allowlisted summaries only; owner notes, evidence detail, paths, credentials, and mutation controls are not exposed.',
@@ -389,38 +405,62 @@ export async function handleRpcMessage(message, fetchImpl = fetch) {
   if (message.method === 'tools/call') {
     const name = params.name;
     const args = params.arguments ?? {};
-    const result = typeof name === 'string'
-      ? await executeTool(name, args, fetchImpl)
-      : { isError: true, content: [{ type: 'text', text: 'Tool name is required.' }] };
+    if (typeof name !== 'string' || !TOOL_DEFINITIONS.some((tool) => tool.name === name)) {
+      return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Unknown tool name.' } };
+    }
+    const result = await executeTool(name, args, getImpl);
     return { jsonrpc: '2.0', id, result };
   }
   return { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found.' } };
 }
 
-async function runStdio() {
+async function writeLine(output, value) {
+  if (output.destroyed || output.writable === false) return false;
+  try {
+    if (!output.write(`${JSON.stringify(value)}\n`)) {
+      await Promise.race([once(output, 'drain'), once(output, 'close')]);
+    }
+  } catch {
+    return false;
+  }
+  return !output.destroyed && output.writable !== false;
+}
+
+export async function runStdio({ input = process.stdin, output = process.stdout, error = process.stderr, rpc = handleRpcMessage } = {}) {
   let pending = Buffer.alloc(0);
-  for await (const chunk of process.stdin) {
-    pending = Buffer.concat([pending, chunk]);
-    let newline = pending.indexOf(0x0a);
+  let discarding = false;
+  for await (const sourceChunk of input) {
+    let chunk = sourceChunk;
+    if (discarding) {
+      const newline = chunk.indexOf(0x0a);
+      if (newline === -1) continue;
+      chunk = chunk.subarray(newline + 1);
+      discarding = false;
+    }
+    const frame = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+    let start = 0;
+    let newline = frame.indexOf(0x0a, start);
     while (newline !== -1) {
-      const line = pending.subarray(0, newline);
-      pending = pending.subarray(newline + 1);
+      const line = frame.subarray(start, newline);
+      start = newline + 1;
       if (line.length > REQUEST_LINE_BYTES_MAX) {
-        process.stderr.write('Site Health MCP discarded an oversized stdio request.\n');
+        error.write('Site Health MCP discarded an oversized stdio request.\n');
       } else if (line.length > 0) {
         let response;
         try {
-          response = await handleRpcMessage(JSON.parse(line.toString('utf8')));
+          response = await rpc(JSON.parse(line.toString('utf8')));
         } catch {
           response = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error.' } };
         }
-        if (response) process.stdout.write(`${JSON.stringify(response)}\n`);
+        if (response && !await writeLine(output, response)) return;
       }
-      newline = pending.indexOf(0x0a);
+      newline = frame.indexOf(0x0a, start);
     }
+    pending = frame.subarray(start);
     if (pending.length > REQUEST_LINE_BYTES_MAX) {
       pending = Buffer.alloc(0);
-      process.stderr.write('Site Health MCP discarded an oversized stdio request.\n');
+      discarding = true;
+      error.write('Site Health MCP discarded an oversized stdio request.\n');
     }
   }
 }

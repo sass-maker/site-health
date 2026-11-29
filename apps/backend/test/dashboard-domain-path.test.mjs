@@ -5,11 +5,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { defaultDomainRatingHistoryPath, DOMAIN_RATING_SCHEMA } from '../lib/domain-rating-collector.mjs';
 import { buildDashboardProjection } from '../lib/dashboard-projection.mjs';
+import { outcomeProjection } from '../lib/dashboard-backend/outcome-projection.mjs';
+import { handleRpcMessage } from '../scripts/mcp-local.mjs';
 
-function writeLegacy(root, domains) {
+function writeLegacy(root, domains, lastUpdated = undefined) {
   const path = join(root, 'archive/drank/data/fleet-dr.json');
   mkdirSync(join(path, '..'), { recursive: true });
-  writeFileSync(path, JSON.stringify({ domains }));
+  writeFileSync(path, JSON.stringify({ domains, ...(lastUpdated === undefined ? {} : { lastUpdated }) }));
 }
 
 function writeNative(home, domains, extra = {}) {
@@ -139,4 +141,28 @@ test('invalid legacy observations remain unmeasured and an absent archive does n
   const alpha = buildDashboardProjection(input).outcomes.domains.find((row) => row.domain === 'alpha.example');
   assert.equal(alpha.status, 'not-measured');
   assert.equal(alpha.signal, null);
+});
+
+test('legacy archive text fallback stays non-measured and is scrubbed through both outcome projections', async (t) => {
+  const { root, input } = fixture(t);
+  writeLegacy(root, { 'alpha.example': { history: [] } }, 'private archive annotation');
+  const dashboard = buildDashboardProjection(input);
+  const raw = dashboard.outcomes.domains.find((row) => row.domain === 'alpha.example');
+  assert.equal(raw.status, 'not-measured');
+  assert.equal(raw.observedAt, 'private archive annotation');
+  const ownerOutcome = outcomeProjection(dashboard, 'domains', { now: input.now });
+  assert.equal(ownerOutcome.rows.find((row) => row.domain === 'alpha.example').observedAt, 'private archive annotation');
+  const response = await handleRpcMessage({
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_domain_outcomes' },
+  }, async () => ({
+    status: 200,
+    headers: { 'x-site-health-projection-persistence': 'disabled' },
+    text: JSON.stringify(ownerOutcome),
+  }));
+  const result = response.result.structuredContent;
+  const alpha = result.items.find((row) => row.domain === 'alpha.example');
+  assert.equal(alpha.status, 'not-measured');
+  assert.equal(alpha.observedAt, null);
+  assert.equal(result.sourceStatus.resultCount, 0);
+  assert.equal(JSON.stringify(result).includes('private archive annotation'), false);
 });

@@ -68,6 +68,7 @@ function sameRequest(existing, input) {
 
 export class SqlDashboardStore {
   constructor({ database, transaction, migrationSql, projects = [] }) {
+    this.supportsNonPersistingProjections = true;
     this.database = database;
     this.transaction = transaction;
     this.projects = projects;
@@ -186,9 +187,10 @@ export class SqlDashboardStore {
     return { key, value, updatedAt: now };
   }
 
-  rebuildProjections({ now = new Date().toISOString(), projects = this.projects } = {}) {
+  rebuildProjections({ now = new Date().toISOString(), projects = this.projects, persistCheckpoint = true } = {}) {
     const events = this.listEvents();
     const projections = buildProjections(events, { now, projects });
+    if (!persistCheckpoint) return projections;
     const checkpoint = this.database.prepare('SELECT COALESCE(MAX(sequence), 0) AS sequence FROM events').get();
     this.database
       .prepare(`
