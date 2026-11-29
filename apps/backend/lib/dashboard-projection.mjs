@@ -95,17 +95,20 @@ function drankProjection(fleetRoot, catalog, home, now) {
   }
   return domainStrengthRoots(projects).map((domain) => {
     const candidateNative = nativePayload?.domains[domain] ?? null;
-    const nativeRecord = candidateNative?.history?.length > 0 ? candidateNative : null;
     const legacyRecord = legacyRecords.get(domain) ?? null;
-    const record = nativeRecord ?? legacyRecord ?? {};
-    const rawHistory = [...(record.history ?? [])]
+    const qualifiedHistory = (record) => selectDomainRatingSamples([...(record?.history ?? [])]
       .filter((item) => numeric(item.ts) !== null
         && Number.isFinite(new Date(Number(item.ts)).getTime())
         && numeric(item.dr) !== null)
-      .sort((left, right) => Number(left.ts) - Number(right.ts));
-    const history = selectDomainRatingSamples(rawHistory.map((item) => ({
-      observedAt: new Date(Number(item.ts)).toISOString(), value: numeric(item.dr),
-    })), now);
+      .map((item) => ({ observedAt: new Date(Number(item.ts)).toISOString(), value: numeric(item.dr) })), now);
+    const nativeHistory = qualifiedHistory(candidateNative);
+    const legacyHistory = qualifiedHistory(legacyRecord);
+    const nativeRecord = nativeHistory.length ? candidateNative : null;
+    const archiveRecord = legacyHistory.length ? legacyRecord : null;
+    const record = nativeRecord ?? archiveRecord ?? (candidateNative?.history?.length ? candidateNative : legacyRecord) ?? {};
+    const history = nativeRecord ? nativeHistory : archiveRecord ? legacyHistory : [];
+    const rawHistory = [...(record.history ?? [])]
+      .filter((item) => numeric(item.ts) !== null && Number.isFinite(new Date(Number(item.ts)).getTime()) && numeric(item.dr) !== null);
     const latest = history.at(-1);
     const observedAt = latest?.observedAt ?? legacyPayload.lastUpdated ?? null;
     return {

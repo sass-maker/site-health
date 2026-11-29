@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { directLoopbackGet, handleRpcMessage, runStdio } from '../scripts/mcp-local.mjs';
-import { createDashboardHandler } from '../lib/dashboard-backend/service.mjs';
+import { createDashboardHandler, localMcpBindingAllowed } from '../lib/dashboard-backend/service.mjs';
 import { DashboardStore } from '../lib/dashboard-backend/store.mjs';
 
 const MCP_ROUTE = '/v1/metric-runs/site-health-local-mcp-v1';
@@ -22,7 +22,7 @@ function fixtureFetch(payloadByPath, calls = []) {
   };
 }
 
-async function invokeDashboard(handler, url, host = '127.0.0.1:4187') {
+async function invokeDashboard(handler, url, host = '127.0.0.1:4187', peer = '127.0.0.1') {
   const response = {
     headers: {},
     setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
@@ -32,7 +32,7 @@ async function invokeDashboard(handler, url, host = '127.0.0.1:4187') {
     },
     end(body) { this.body = body; },
   };
-  await handler({ url, method: 'GET', headers: { host }, socket: { remoteAddress: '127.0.0.1' } }, response);
+  await handler({ url, method: 'GET', headers: { host }, socket: { remoteAddress: peer } }, response);
   return response;
 }
 
@@ -161,7 +161,9 @@ test('domain outcomes omit provenance and bound result rows and history', async 
       projects: [{ id: 'anchor', name: 'Anchor' }],
       signal: {
         label: 'Domain Rating', value: 42, observedAt: '2026-11-30T00:00:00.000Z',
-        series: Array.from({ length: 20 }, (_, index) => ({ observedAt: `2026-11-${String(index + 1).padStart(2, '0')}`, value: index })),
+        series: Array.from({ length: 20 }, (_, index) => ({
+          observedAt: index === 19 ? '2026-11-30T00:00:00Z' : `2026-11-${String(index + 1).padStart(2, '0')}T00:00:00Z`, value: index === 19 ? 42 : index,
+        })),
       },
     }],
   };
@@ -205,9 +207,9 @@ test('projection dates are normalized and missing measurements stay explicit', a
   }, fixtureFetch({ [MCP_ROUTE]: {
     family: 'domains',
     generatedAt: '2026-02-31T00:00:00.000Z',
-    sourceStatus: { state: 'stale', refreshState: 'succeeded', resultCount: 0, observedAt: 'opaque source field' },
+    sourceStatus: { state: 'stale', refreshState: 'succeeded', resultCount: 0, observedAt: null },
     total: 1, offset: 0, limit: 20, nextOffset: null,
-    items: [{ domain: 'archive.example', status: 'not-measured', observedAt: 'untrusted legacy archive text', signal: { observedAt: 'not-a-date', value: null } }],
+    items: [{ domain: 'archive.example', status: 'not-measured', observedAt: null, signal: { observedAt: null, value: null, series: [] } }],
   } }));
   const result = response.result.structuredContent;
   assert.equal(result.generatedAt, null);
@@ -242,11 +244,51 @@ test('MCP rejects mismatched lookup identity, operation family, ratings, and pag
     found: false, project: { id: 'beta', name: 'Beta' }, generatedAt: '2026-11-30T00:00:00.000Z',
   });
   assert.equal(mismatchedLookup.result.isError, true);
-  const row = { domain: 'alpha.example', status: 'fresh', observedAt: '2026-11-30T00:00:00.000Z', projects: [], signal: { value: 42, observedAt: '2026-11-30T00:00:00.000Z', series: [] } };
-  const base = { family: 'domains', total: 1, offset: 0, limit: 1, nextOffset: null, items: [row], sourceStatus: { state: 'fresh', refreshState: 'succeeded', resultCount: 1 } };
+  const row = { domain: 'alpha.example', status: 'fresh', observedAt: '2026-11-30T00:00:00.000Z', projects: [], signal: { value: 42, observedAt: '2026-11-30T00:00:00.000Z', series: [{ value: 42, observedAt: '2026-11-30T00:00:00.000Z' }] } };
+  const base = { family: 'domains', total: 1, offset: 0, limit: 1, nextOffset: null, items: [row], sourceStatus: { state: 'fresh', refreshState: 'succeeded', resultCount: 1, observedAt: row.observedAt, refreshLastSuccessAt: null } };
   assert.equal((await call('list_domain_outcomes', { limit: 1 }, { ...base, family: 'performance' })).result.isError, true);
   assert.equal((await call('list_domain_outcomes', { limit: 1 }, { ...base, limit: 2 })).result.isError, true);
   assert.equal((await call('list_domain_outcomes', { limit: 1 }, { ...base, items: [{ ...row, signal: { ...row.signal, value: 101 } }] })).result.isError, true);
+  assert.equal((await call('list_domain_outcomes', { limit: 1 }, { ...base, items: [], nextOffset: 0 })).result.isError, true);
+  assert.equal((await call('list_domain_outcomes', { limit: 1 }, { ...base, sourceStatus: { ...base.sourceStatus, resultCount: -1 } })).result.isError, true);
+  assert.equal((await call('list_domain_outcomes', { limit: 1 }, { ...base, items: [{ ...row, status: 'not-measured' }] })).result.isError, true);
+  assert.equal((await call('list_domain_outcomes', { limit: 1 }, { ...base, items: [{ ...row, signal: { ...row.signal, series: [{ value: 101, observedAt: row.observedAt }] } }] })).result.isError, true);
+  const listWithCoercedId = await call('list_project_readiness', {}, {
+    total: 1, offset: 0, limit: 20, nextOffset: null, items: [{ id: ['alpha'], name: 'Alpha' }],
+  });
+  assert.equal(listWithCoercedId.result.isError, true);
+});
+
+test('bounded filter results retain long-name matches and requested members beyond caps', async (t) => {
+  const at = new Date().toISOString();
+  const projectIds = [...Array.from({ length: 40 }, (_, index) => `member-${String(index).padStart(2, '0')}`), 'target'];
+  const longName = `${'N'.repeat(135)} UniqueSuffix`;
+  const store = new DashboardStore({ databasePath: ':memory:', projects: [
+    { id: 'target', name: longName, lifecycle: { status: 'active' }, priority: 'P2', priorityApplicable: true },
+  ] });
+  t.after(() => store.close());
+  const handler = createDashboardHandler({
+    store,
+    visibilityPortfolio: { eligible: [], scheduleIntent: {} },
+    projectCollectionsProvider: () => [{ id: 'all-projects', name: 'All', projectIds }],
+    projectionProvider: () => ({ generatedAt: at, outcomes: { domains: [{
+      domain: 'example.com', provider: 'test', status: 'fresh', observedAt: at,
+      projects: projectIds.map((id) => ({ projectId: id, name: id === 'target' ? longName : id })),
+      signal: { label: 'Domain rating', value: 42, observedAt: at, series: [{ value: 42, observedAt: at }] },
+    }] } }),
+  });
+  const call = (name, args) => handleRpcMessage({
+    jsonrpc: '2.0', id: 82, method: 'tools/call', params: { name, arguments: args },
+  }, async (url) => {
+    const response = await invokeDashboard(handler, new URL(url).pathname + new URL(url).search);
+    return { status: response.status, headers: response.headers, text: response.body };
+  });
+  const readiness = await call('list_project_readiness', { query: 'UniqueSuffix' });
+  assert.equal(readiness.result.structuredContent.items[0].id, 'target');
+  const collections = await call('list_project_collections', { project_id: 'target' });
+  assert.equal(collections.result.structuredContent.items[0].projectIds[0], 'target');
+  const domains = await call('list_domain_outcomes', { project_id: 'target' });
+  assert.equal(domains.result.structuredContent.items[0].projects[0].id, 'target');
 });
 
 test('initialization negotiates only the implemented protocol version', async () => {
@@ -286,6 +328,22 @@ test('direct transport pins the socket destination even when proxy variables are
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   }
+});
+
+test('direct transport aborts promptly and enforces an overall HTTP deadline', async () => {
+  const makeRequest = () => {
+    const request = new EventEmitter();
+    request.setTimeout = () => {};
+    request.end = () => {};
+    request.destroy = (error) => { queueMicrotask(() => request.emit('error', error)); return request; };
+    return request;
+  };
+  const url = new URL(`http://127.0.0.1:4187${MCP_ROUTE}?tool=list_project_readiness`);
+  await assert.rejects(directLoopbackGet(url, () => makeRequest(), { timeoutMs: 5 }), /overall deadline/u);
+  const controller = new AbortController();
+  const cancelled = directLoopbackGet(url, () => makeRequest(), { signal: controller.signal, timeoutMs: 1000 });
+  controller.abort();
+  await assert.rejects(cancelled, /cancelled/u);
 });
 
 test('stdio discards an entire oversized frame and recovers on the next frame', async () => {
@@ -368,6 +426,23 @@ test('stdio still propagates a genuine stdin error', async () => {
   const failure = new Error('stdin failed');
   input.destroy(failure);
   await assert.rejects(served, /stdin failed/u);
+});
+
+test('stdio aborts an active RPC and settles when stdout closes', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  let aborted = false;
+  const served = runStdio({ input, output, rpc: (_message, _get, { signal }) => new Promise((_resolve, reject) => {
+    markStarted();
+    signal.addEventListener('abort', () => { aborted = true; reject(new Error('cancelled')); }, { once: true });
+  }) });
+  input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 34, method: 'tools/call' })}\n`);
+  await started;
+  output.destroy();
+  await served;
+  assert.equal(aborted, true);
 });
 
 test('all versioned MCP reads advertise the compact contract and leave checkpoints untouched', async (t) => {
@@ -552,6 +627,30 @@ test('prototype-named operation queries are rejected as invalid input', async (t
     const response = await invokeDashboard(handler, `${MCP_ROUTE}?tool=${encodeURIComponent(tool)}`);
     assert.equal(response.status, 400, tool);
   }
+});
+
+test('local MCP requires both loopback Host and loopback socket peer', async (t) => {
+  let projections = 0;
+  const store = new DashboardStore({ databasePath: ':memory:', projects: [] });
+  t.after(() => store.close());
+  const handler = createDashboardHandler({
+    store, visibilityPortfolio: { eligible: [], scheduleIntent: {} },
+    projectionProvider: ({ now }) => { projections += 1; return { generatedAt: now, outcomes: { domains: [] } }; },
+  });
+  const before = projections;
+  const remote = await invokeDashboard(handler, `${MCP_ROUTE}?tool=list_project_readiness`, '127.0.0.1:4187', '192.168.1.20');
+  assert.equal(remote.status, 403);
+  assert.equal(projections, before);
+  assert.equal(localMcpBindingAllowed('127.0.0.1'), true);
+  assert.equal(localMcpBindingAllowed('127.0.0.2'), true);
+  assert.equal(localMcpBindingAllowed('::1'), true);
+  assert.equal(localMcpBindingAllowed('0.0.0.0'), false);
+  assert.equal(localMcpBindingAllowed('::'), false);
+  const publicBoundHandler = createDashboardHandler({
+    store, visibilityPortfolio: { eligible: [], scheduleIntent: [] }, localMcpEnabled: localMcpBindingAllowed('0.0.0.0'),
+  });
+  const disabled = await invokeDashboard(publicBoundHandler, `${MCP_ROUTE}?tool=list_project_readiness`);
+  assert.equal(disabled.status, 404);
 });
 
 test('legacy non-persisting header no longer changes ordinary readiness response semantics', async (t) => {

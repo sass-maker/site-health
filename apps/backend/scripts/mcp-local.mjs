@@ -8,6 +8,8 @@ const PAGE_SIZE_MAX = 50;
 const OFFSET_MAX = 10_000;
 const RESPONSE_BYTES_MAX = 2 * 1024 * 1024;
 const REQUEST_LINE_BYTES_MAX = 1024 * 1024;
+const DOMAIN_FRESHNESS_MS = 7 * 24 * 60 * 60 * 1000;
+const CLOCK_TOLERANCE_MS = 5 * 60 * 1000;
 const PROJECT_ID = /^[a-z0-9][a-z0-9-]{0,79}$/u;
 const PROTOCOL_VERSION = '2025-06-18';
 
@@ -179,38 +181,57 @@ function domainOutcomeSummary(row) {
   };
 }
 
-export function directLoopbackGet(url, requestImpl = httpRequest) {
+export function directLoopbackGet(url, requestImpl = httpRequest, { signal, timeoutMs = 10_000 } = {}) {
   return new Promise((resolve, reject) => {
-    const request = requestImpl({
+    let settled = false;
+    const options = {
       protocol: 'http:', hostname: '127.0.0.1', port: 4187,
       path: `${url.pathname}${url.search}`, method: 'GET', agent: false,
       headers: { accept: 'application/json' },
-    }, (response) => {
+      ...(signal ? { signal } : {}),
+    };
+    let deadline;
+    const request = requestImpl(options, (response) => {
       const chunks = [];
       let bytes = 0;
-      response.on('error', reject);
+      response.on('error', fail);
       const declaredBytes = Number(response.headers['content-length']);
       if (Number.isFinite(declaredBytes) && declaredBytes > RESPONSE_BYTES_MAX) {
-        response.destroy(new Error('Local dashboard response exceeded the 2 MiB limit.'));
+        request.destroy(new Error('Local dashboard response exceeded the 2 MiB limit.'));
         return;
       }
       response.on('data', (chunk) => {
         bytes += chunk.length;
         if (bytes > RESPONSE_BYTES_MAX) {
-          response.destroy(new Error('Local dashboard response exceeded the 2 MiB limit.'));
+          request.destroy(new Error('Local dashboard response exceeded the 2 MiB limit.'));
           return;
         }
         chunks.push(chunk);
       });
-      response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, text: Buffer.concat(chunks).toString('utf8') }));
+      response.on('end', () => finish(() => resolve({ status: response.statusCode, headers: response.headers, text: Buffer.concat(chunks).toString('utf8') })));
     });
+    const cleanup = () => {
+      if (deadline) clearTimeout(deadline);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const finish = (complete) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      complete();
+    };
+    const fail = (error) => finish(() => reject(error));
+    const onAbort = () => request.destroy(Object.assign(new Error('Local dashboard request cancelled.'), { code: 'ABORT_ERR' }));
     request.setTimeout(5_000, () => request.destroy(new Error('Local dashboard request timed out.')));
-    request.on('error', reject);
+    request.on('error', fail);
+    if (signal?.aborted) { onAbort(); return; }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    deadline = setTimeout(() => request.destroy(new Error('Local dashboard request exceeded its overall deadline.')), timeoutMs);
     request.end();
   });
 }
 
-async function readLocal(tool, args, getImpl = directLoopbackGet) {
+async function readLocal(tool, args, getImpl = directLoopbackGet, requestOptions = {}) {
   const url = new URL(LOCAL_MCP_PATH, DASHBOARD_ORIGIN);
   url.searchParams.set('tool', tool);
   for (const [key, value] of Object.entries(args)) {
@@ -219,7 +240,9 @@ async function readLocal(tool, args, getImpl = directLoopbackGet) {
   if (url.origin !== DASHBOARD_ORIGIN || url.pathname !== LOCAL_MCP_PATH) {
     throw new Error('Unsupported local dashboard route.');
   }
-  const response = await getImpl(url);
+  const response = getImpl === directLoopbackGet
+    ? await getImpl(url, httpRequest, requestOptions)
+    : await getImpl(url, requestOptions);
   if (response.status === 404) throw new Error('Local dashboard does not support the versioned MCP read contract. Restart Site Health with the current backend.');
   if (response.status < 200 || response.status >= 300) throw new Error(`Local Site Health dashboard returned HTTP ${response.status}.`);
   if (response.headers?.['x-site-health-local-mcp-contract'] !== 'site-health.local-mcp.v1'
@@ -253,8 +276,8 @@ function requirePageContract(payload, args, label) {
   const total = payload?.total;
   const items = payload?.items;
   if (!Array.isArray(items) || !Number.isSafeInteger(total) || total < 0
-    || payload.offset !== args.offset || payload.limit !== args.limit || items.length > args.limit
-    || items.length > Math.max(0, total - args.offset)) {
+    || payload.offset !== args.offset || payload.limit !== args.limit
+    || items.length !== Math.min(args.limit, Math.max(0, total - args.offset))) {
     throw new Error(`${label} response did not match the requested page.`);
   }
   const expectedNext = args.offset + items.length < total ? args.offset + items.length : null;
@@ -263,8 +286,73 @@ function requirePageContract(payload, args, label) {
 }
 
 function requireProjectRow(project) {
-  if (!project || typeof project !== 'object' || !PROJECT_ID.test(project.id ?? '') || typeof project.name !== 'string') {
+  if (!project || typeof project !== 'object' || typeof project.id !== 'string' || !PROJECT_ID.test(project.id) || typeof project.name !== 'string') {
     throw new Error('Readiness response contained an invalid project row.');
+  }
+}
+
+function requireDomainContract(payload, args, items) {
+  const source = payload?.sourceStatus;
+  if (payload.family !== 'domains' || !source || typeof source !== 'object'
+    || !['fresh', 'stale'].includes(source.state)
+    || !['running', 'succeeded', 'failed', 'unavailable', 'unknown'].includes(source.refreshState)
+    || !Number.isSafeInteger(source.resultCount) || source.resultCount < 0 || source.resultCount > payload.total) {
+    throw new Error('Domain outcome response contained invalid source metadata.');
+  }
+  const sourceObservedAt = timestamp(source.observedAt);
+  const generatedAt = timestamp(payload.generatedAt);
+  if ((source.resultCount === 0) !== (sourceObservedAt === null)
+    || (source.resultCount === 0 && source.observedAt !== null)
+    || (source.observedAt != null && sourceObservedAt === null)
+    || (source.refreshLastSuccessAt != null && !timestamp(source.refreshLastSuccessAt))
+    || (source.state === 'fresh' && source.resultCount === 0)
+    || (source.refreshFailureCode !== undefined && (source.refreshFailureCode !== 'REFRESH_ABANDONED' || source.refreshState !== 'failed'))) {
+    throw new Error('Domain outcome response contained contradictory freshness metadata.');
+  }
+  if (sourceObservedAt && generatedAt) {
+    const age = Date.parse(generatedAt) - Date.parse(sourceObservedAt);
+    if (age < -CLOCK_TOLERANCE_MS || (source.state === 'fresh') !== (age <= DOMAIN_FRESHNESS_MS)) {
+      throw new Error('Domain outcome freshness did not match its observation time.');
+    }
+  } else if (source.state === 'fresh') {
+    throw new Error('Fresh domain source metadata requires valid timestamps.');
+  }
+  let pageMeasured = 0;
+  for (const row of items) {
+    if (typeof row?.domain !== 'string' || !row.domain || row.domain.length > 253
+      || (args.domain && row.domain.toLocaleLowerCase() !== args.domain.toLocaleLowerCase())
+      || (args.project_id && !row.projects?.some((project) => (project.id ?? project.projectId) === args.project_id))) {
+      throw new Error('Domain outcome response did not match the requested filters.');
+    }
+    const signal = row.signal;
+    if (row.status === 'not-measured') {
+      if (!signal || typeof signal !== 'object' || signal.value !== null || signal.observedAt !== null
+        || !Array.isArray(signal.series) || signal.series.length !== 0) {
+        throw new Error('Unmeasured domain row contained measurement values.');
+      }
+      if (row.observedAt != null) throw new Error('Unmeasured domain row contained an observation date.');
+      continue;
+    }
+    if (!['fresh', 'stale'].includes(row.status) || !signal || typeof signal !== 'object'
+      || typeof signal.value !== 'number' || !Number.isFinite(signal.value) || signal.value < 0 || signal.value > 100
+      || !timestamp(row.observedAt) || !timestamp(signal.observedAt)
+      || Date.parse(signal.observedAt) !== Date.parse(row.observedAt) || !Array.isArray(signal.series) || !signal.series.length) {
+      throw new Error('Measured domain row contained invalid values.');
+    }
+    let previous = Number.NEGATIVE_INFINITY;
+    for (const point of signal.series) {
+      const time = timestamp(point?.observedAt);
+      if (!time || typeof point.value !== 'number' || !Number.isFinite(point.value) || point.value < 0 || point.value > 100
+        || Date.parse(time) < previous) throw new Error('Domain history contained invalid measurements.');
+      previous = Date.parse(time);
+    }
+    const latest = signal.series.at(-1);
+    if (latest.value !== signal.value || Date.parse(latest.observedAt) !== Date.parse(signal.observedAt)) throw new Error('Domain headline did not match its history.');
+    pageMeasured += 1;
+  }
+  if (pageMeasured > source.resultCount
+    || (args.offset === 0 && items.length === payload.total && pageMeasured !== source.resultCount)) {
+    throw new Error('Domain source count did not cover the returned measurements.');
   }
 }
 
@@ -327,14 +415,14 @@ function validateArgs(name, input) {
   throw inputError('Unknown Site Health tool.');
 }
 
-async function executeTool(name, input, getImpl = directLoopbackGet) {
+async function executeTool(name, input, getImpl = directLoopbackGet, requestOptions = {}) {
   try {
     const args = validateArgs(name, input);
     if (name === 'list_project_readiness') {
-      const payload = await readLocal(name, args, getImpl);
+      const payload = await readLocal(name, args, getImpl, requestOptions);
       const items = requirePageContract(payload, args, 'Readiness');
       items.forEach(requireProjectRow);
-      if (args.query && items.some((project) => !`${project.id} ${project.name}`.toLocaleLowerCase().includes(args.query.toLocaleLowerCase()))) {
+      if (args.query && items.some((project) => project.queryMatched !== true)) {
         throw new Error('Readiness response did not match the requested query.');
       }
       return toolReply({
@@ -344,7 +432,7 @@ async function executeTool(name, input, getImpl = directLoopbackGet) {
       });
     }
     if (name === 'get_project_readiness') {
-      const payload = await readLocal(name, args, getImpl);
+      const payload = await readLocal(name, args, getImpl, requestOptions);
       const project = payload?.project;
       if (!payload || typeof payload.found !== 'boolean') throw new Error('Readiness response did not contain a project result.');
       if (!payload.found) {
@@ -360,7 +448,7 @@ async function executeTool(name, input, getImpl = directLoopbackGet) {
       });
     }
     if (name === 'list_project_collections') {
-      const payload = await readLocal(name, args, getImpl);
+      const payload = await readLocal(name, args, getImpl, requestOptions);
       const items = requirePageContract(payload, args, 'Project collection');
       if (items.some((collection) => !collection || typeof collection.id !== 'string' || typeof collection.name !== 'string'
         || !Array.isArray(collection.projectIds) || (args.project_id && !collection.projectIds.includes(args.project_id)))) {
@@ -371,15 +459,9 @@ async function executeTool(name, input, getImpl = directLoopbackGet) {
         nextOffset: finiteNumber(payload.nextOffset), items: items.map(collectionSummary),
       });
     }
-    const payload = await readLocal(name, args, getImpl);
+    const payload = await readLocal(name, args, getImpl, requestOptions);
     const items = requirePageContract(payload, args, 'Domain outcome');
-    if (payload.family !== 'domains' || items.some((row) => typeof row?.domain !== 'string'
-      || (args.domain && row.domain.toLocaleLowerCase() !== args.domain.toLocaleLowerCase())
-      || (args.project_id && !row.projects?.some((project) => (project.id ?? project.projectId) === args.project_id))
-      || (row.signal?.value != null && (typeof row.signal.value !== 'number' || !Number.isFinite(row.signal.value) || row.signal.value < 0 || row.signal.value > 100))
-      || (row.status === 'fresh' && (typeof row.signal?.value !== 'number' || !timestamp(row.signal.observedAt))))) {
-      throw new Error('Domain outcome response contained invalid rows.');
-    }
+    requireDomainContract(payload, args, items);
     const rows = items.map(domainOutcomeSummary);
     return toolReply({
       family: 'domains',
@@ -403,7 +485,7 @@ async function executeTool(name, input, getImpl = directLoopbackGet) {
   }
 }
 
-export async function handleRpcMessage(message, getImpl = directLoopbackGet) {
+export async function handleRpcMessage(message, getImpl = directLoopbackGet, requestOptions = {}) {
   if (!message || typeof message !== 'object' || Array.isArray(message) || message.jsonrpc !== '2.0') {
     return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC request.' } };
   }
@@ -435,7 +517,7 @@ export async function handleRpcMessage(message, getImpl = directLoopbackGet) {
     if (typeof name !== 'string' || !TOOL_DEFINITIONS.some((tool) => tool.name === name)) {
       return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Unknown tool name.' } };
     }
-    const result = await executeTool(name, args, getImpl);
+    const result = await executeTool(name, args, getImpl, requestOptions);
     return { jsonrpc: '2.0', id, result };
   }
   return { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found.' } };
@@ -494,14 +576,22 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
   let pending = Buffer.alloc(0);
   let discarding = false;
   let outputOpen = !output.destroyed && output.writable !== false;
+  const stopped = Symbol('stdio stopped');
+  const controller = new AbortController();
+  let resolveShutdown;
+  const shutdown = new Promise((resolve) => { resolveShutdown = resolve; });
   const stopOnOutputFailure = () => {
+    if (!outputOpen) return;
     outputOpen = false;
+    controller.abort();
+    resolveShutdown(stopped);
     if (!input.destroyed && typeof input.destroy === 'function') input.destroy();
   };
   output.on('error', stopOnOutputFailure);
   output.once('close', stopOnOutputFailure);
   output.once('finish', stopOnOutputFailure);
   try {
+    if (!outputOpen) { stopOnOutputFailure(); return; }
     for await (const sourceChunk of input) {
       let chunk = sourceChunk;
       if (discarding) {
@@ -519,10 +609,15 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
         if (line.length <= REQUEST_LINE_BYTES_MAX && line.length > 0) {
           let response;
           try {
-            response = await rpc(JSON.parse(line.toString('utf8')));
+            const message = JSON.parse(line.toString('utf8'));
+            response = await Promise.race([
+              Promise.resolve().then(() => rpc(message, directLoopbackGet, { signal: controller.signal, timeoutMs: 10_000 })),
+              shutdown,
+            ]);
           } catch {
             response = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error.' } };
           }
+          if (response === stopped || !outputOpen) return;
           if (response && !await writeLine(output, response, () => outputOpen)) return;
         }
         newline = frame.indexOf(0x0a, start);

@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
+import { isIP } from 'node:net';
 
 import { buildDashboardProjection } from '../dashboard-projection.mjs';
 import { createMetricRunController } from './metric-runs.mjs';
@@ -71,24 +72,34 @@ function localMcpProject(project) {
   };
 }
 
-function localMcpCollection(collection) {
+function requestedProjectFirst(values, projectId, getId = (value) => value) {
+  const selected = [...values];
+  const index = projectId ? selected.findIndex((value) => getId(value) === projectId) : -1;
+  if (index > 0) selected.unshift(selected.splice(index, 1)[0]);
+  return selected;
+}
+
+function localMcpCollection(collection, projectId) {
   return {
     id: typeof collection?.id === 'string' ? collection.id.slice(0, 100) : null,
     name: typeof collection?.name === 'string' ? collection.name.slice(0, 120) : null,
     rootDomain: typeof collection?.rootDomain === 'string' ? collection.rootDomain.slice(0, 253) : null,
     priority: ['P0', 'P1', 'P2', 'P3', 'P4'].includes(collection?.priority) ? collection.priority : null,
-    projectIds: Array.isArray(collection?.projectIds) ? collection.projectIds.filter((id) => typeof id === 'string' && LOCAL_MCP_ID.test(id)).slice(0, 40) : [],
+    projectIds: Array.isArray(collection?.projectIds)
+      ? requestedProjectFirst(collection.projectIds.filter((id) => typeof id === 'string' && LOCAL_MCP_ID.test(id)), projectId).slice(0, 40)
+      : [],
   };
 }
 
-function localMcpDomain(row) {
+function localMcpDomain(row, projectId) {
   const signal = row?.signal && typeof row.signal === 'object' ? row.signal : {};
+  const projects = Array.isArray(row?.projects) ? requestedProjectFirst(row.projects, projectId, (project) => project?.projectId) : [];
   return {
     domain: typeof row?.domain === 'string' ? row.domain.slice(0, 253) : null,
-    projects: Array.isArray(row?.projects) ? row.projects.slice(0, 40).map((project) => ({
+    projects: projects.slice(0, 40).map((project) => ({
       id: typeof project?.projectId === 'string' ? project.projectId.slice(0, 80) : null,
       name: typeof project?.name === 'string' ? project.name.slice(0, 120) : null,
-    })) : [],
+    })),
     provider: typeof row?.provider === 'string' ? row.provider.slice(0, 80) : null,
     status: ['fresh', 'stale', 'invalid', 'unavailable', 'retained', 'unknown', 'not-measured'].includes(row?.status) ? row.status : 'unknown',
     observedAt: typeof row?.observedAt === 'string' ? row.observedAt.slice(0, 40) : null,
@@ -174,6 +185,19 @@ function loopbackHostAllowed(request) {
     return !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash
       && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
   } catch { return false; }
+}
+
+export function localMcpBindingAllowed(host) {
+  const address = typeof host === 'string' ? host.toLowerCase() : '';
+  return address === 'localhost' || address === '::1' || address === '[::1]'
+    || (isIP(address) === 4 && address.startsWith('127.'));
+}
+
+function loopbackPeerAllowed(request) {
+  const peer = request.socket?.remoteAddress?.toLowerCase();
+  if (!peer) return false;
+  if (peer === '::1' || (isIP(peer) === 4 && peer.startsWith('127.'))) return true;
+  return peer.startsWith('::ffff:127.') && isIP(peer.slice('::ffff:'.length)) === 4;
 }
 
 function browserMutationError(request, allowedOrigin) {
@@ -337,7 +361,7 @@ export function createDashboardHandler({
     if (!localMcpEnabled) return json(response, 404, { error: 'route not found' });
     // This route is kept inside the pre-projection metric-run dispatch. Older
     // backends return 404 here before their ordinary reads can write checkpoints.
-    if (!loopbackHostAllowed(request)) return json(response, 403, { error: 'Unknown dashboard host' });
+    if (!loopbackHostAllowed(request) || !loopbackPeerAllowed(request)) return json(response, 403, { error: 'Unknown dashboard host' });
     if (store.supportsNonPersistingProjections !== true) return json(response, 503, { error: 'non-persisting projection reads are unavailable' });
     const args = localMcpArgs(url);
     const at = now();
@@ -351,11 +375,13 @@ export function createDashboardHandler({
       } else {
         const needle = (args.query ?? '').trim().toLocaleLowerCase();
         const filtered = full.projects.filter((project) => !needle || `${project.id} ${project.name}`.toLocaleLowerCase().includes(needle));
-        data = { generatedAt: full.generatedAt, ...localMcpPage(filtered, args, localMcpProject) };
+        data = { generatedAt: full.generatedAt, ...localMcpPage(filtered, args, (project) => ({
+          ...localMcpProject(project), ...(needle ? { queryMatched: true } : {}),
+        })) };
       }
     } else if (args.tool === 'list_project_collections') {
       const filtered = projectCollectionsProvider().filter((collection) => !args.projectId || collection?.projectIds?.includes(args.projectId));
-      data = localMcpPage(filtered, args, localMcpCollection);
+      data = localMcpPage(filtered, args, (collection) => localMcpCollection(collection, args.projectId));
     } else {
       const projections = readCurrentProjections({ persistCheckpoint: false });
       const projection = cachedDashboardProjection(projections);
@@ -381,12 +407,12 @@ export function createDashboardHandler({
             observedAt: null,
             sortAt: Number.NEGATIVE_INFINITY,
             sourceState: notMeasured ? 'not-measured' : 'invalid',
-            row: localMcpDomain({
+            row: {
               ...row,
               status: notMeasured ? 'not-measured' : 'invalid',
               observedAt: null,
               signal: sourceSignal ? { ...sourceSignal, value: null, observedAt: null, series: [] } : null,
-            }),
+            },
           };
         }
         const status = latest.state === 'current' ? 'fresh' : 'stale';
@@ -396,7 +422,7 @@ export function createDashboardHandler({
           observedAt: observation,
           sortAt: Date.parse(observation),
           sourceState: status,
-          row: localMcpDomain({
+          row: {
             ...row,
             status,
             observedAt: observation,
@@ -406,7 +432,7 @@ export function createDashboardHandler({
               observedAt: observation,
               series: samples.map((sample) => ({ observedAt: sample.observedAt, value: sample.value })),
             },
-          }),
+          },
         };
       });
       const measured = qualifiedRows.filter((entry) => entry.measured);
@@ -415,7 +441,7 @@ export function createDashboardHandler({
         .filter((entry) => entry.measured || entry.sourceState === 'not-measured')
         .sort((left, right) => left.sortAt - right.sortAt)
         .map((entry) => entry.row);
-      const page = localMcpPage(visibleRows, args);
+      const page = localMcpPage(visibleRows, args, (row) => localMcpDomain(row, args.projectId));
       const abandoned = isAbandonedRefreshReceipt(receipt, at)
         || (receipt?.state === 'failed' && receipt?.failure?.code === ABANDONED_RUN_FAILURE.code);
       data = {
@@ -625,6 +651,7 @@ export function startDashboardService({
   const server = createServer(
     createDashboardHandler({
       store,
+      localMcpEnabled: localMcpBindingAllowed(host),
       ownerToken,
       trustLoopback,
       ...(visibilityPortfolio ? { visibilityPortfolio } : {}),

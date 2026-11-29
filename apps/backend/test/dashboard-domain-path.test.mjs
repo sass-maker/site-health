@@ -145,6 +145,17 @@ test('empty or invalid native history falls back per domain without blending', (
   }
 });
 
+test('future-only native history falls back to a valid archive reading', (t) => {
+  const { root, input } = fixture(t);
+  const now = Date.parse(input.now);
+  writeLegacy(root, { 'alpha.example': { history: [{ ts: now - 60_000, dr: 42 }] } });
+  writeNative(root, { 'alpha.example': { history: [{ ts: now + 10 * 60_000, dr: 77 }] } });
+  const alpha = buildDashboardProjection(input).outcomes.domains.find((row) => row.domain === 'alpha.example');
+  assert.equal(alpha.signal.value, 42);
+  assert.equal(alpha.provider, 'Drank archive');
+  assert.equal(alpha.provenance, 'legacy');
+});
+
 test('malformed native JSON falls back to read-only archive data without changing it', (t) => {
   const { root, input } = fixture(t);
   writeLegacy(root, {
