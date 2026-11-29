@@ -4,10 +4,10 @@ Observed through the GitHub API at `2026-10-09T03:02:38.910Z`. This is the agent
 
 Dossier contract: [`schema.json`](./schema.json). Verification means evidence was collected and attributed; workflow health is reported separately.
 
-- Workflows: 196
+- Workflows: 195
 - Cron/scheduled workflows: 28
-- Attention: action-required 4, clear 151, ignored 18, missing-data 10, reconcile 10, review-history 3
-- Inventory sources: github-generated 16, remote-only 10, tracked 170
+- Attention: action-required 4, clear 150, ignored 18, missing-data 10, reconcile 10, review-history 3
+- Inventory sources: github-generated 16, remote-only 10, tracked 169
 
 “Latest” is the latest run of any trigger. “Default branch” checks the latest push run against the exact current default-branch SHA. “Schedule” queries scheduled runs separately so a manual dispatch cannot hide a stopped cron.
 
@@ -15,7 +15,6 @@ Dossier contract: [`schema.json`](./schema.json). Verification means evidence wa
 
 | Project | Workflow | File | Inventory | API | Triggers | Cron | Latest | Default branch | Schedule | Disposition | Attention |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| [agent-inbox](./agent-inbox.yaml) | [tests](https://github.com/sarthakagrawal927/agentbox/actions/runs/37877413319) | `.github/workflows/tests.yml` | tracked | active | push, workflow_dispatch | — | running (2026-10-09) | running (2026-10-09) | not-applicable | active | clear |
 | [agent-testing](./agent-testing.yaml) | [CI](https://github.com/Significant-Hobbies/agent-testing/actions/runs/37828078439) | `.github/workflows/ci.yml` | tracked | active | pull_request, push | — | healthy (2026-10-08) | healthy (2026-10-08) | not-applicable | active | clear |
 | [ai-game](./ai-game.yaml) | [CI](https://github.com/Significant-Hobbies/aliveville/actions/runs/37821140524) | `.github/workflows/ci.yml` | tracked | active | pull_request, push | — | healthy (2026-10-08) | healthy (2026-10-08) | not-applicable | active | clear |
 | [ai-game](./ai-game.yaml) | [Deploy aliveville landing](https://github.com/Significant-Hobbies/aliveville/actions/runs/37749994529) | `.github/workflows/deploy-aliveville.yml` | tracked | active | workflow_dispatch | — | healthy (2026-10-08) | not-applicable | not-applicable | active | clear |

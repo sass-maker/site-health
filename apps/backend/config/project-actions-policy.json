@@ -1,10 +1,6 @@
 {
   "schemaVersion": 1,
   "projects": {
-    "agent-inbox": {
-      "disposition": "active",
-      "reason": "Owner-added local Agent Inbox project; bounded work follows agentbox/PRODUCT.md."
-    },
     "agent-office": {
       "disposition": "ignored",
       "reason": "Portfolio lifecycle cleanup (2026-09-06): project is inactive. No unattended feature work, bulk enrichment, or speculative expansion. CI/deploy workflows remain for preservation and security."

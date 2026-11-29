@@ -81,7 +81,6 @@ topic categories remain separate: see [topic categories](project-categories-2026
 | Formula Composition Engine | Personal use | Your internal formula workflow; public acquisition competition is outside the owner-approved scope (2026-10-23). |
 | Every Song Is a Website | Attention / money | Owner explicitly specified attention/money only. |
 | ContextDaddy | Attention / money, Personal use | Inspect and debug your local coding-agent workflow. Also an external commercial/attention bet (owner correction, 2026-10-23). |
-| Agent Inbox | Personal use | Your own local coding-agent inbox. |
 | techdata | Attention / money, Personal use | One public data workbench for the collections you also explore yourself. |
 
 ## Portfolio summary
@@ -297,10 +296,6 @@ Source and exact scope boundaries: [reviewed decisions](qualification/nonpersona
 ## Owner-approved Fleet membership — 2026-10-08
 
 Field Track and War Chest are retired from active Fleet. Their canonical records preserve historical ownership and source; this decision does not decommission hosting or archive remote repositories.
-
-| Project | Classification | Why | Current state | Next decision |
-| --- | --- | --- | --- | --- |
-| Agent Inbox (`agent-inbox`) | Active local personal tool | Notice local coding-agent requests and reach the correct verified conversation. | Owner-added Agentbox fork; local unsigned development baseline, private Fleet listing; physical sleep/wake, notifications and outside-session parity remain open. | Complete the bounded local qualification in `agentbox/PRODUCT.md` before public sharing. |
 
 ## Owner-approved techdata workbench — updated 2026-10-22
 
