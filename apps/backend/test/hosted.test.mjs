@@ -150,6 +150,13 @@ test('owner authentication tolerates modest issuer clock skew and rejects stale 
   assert.equal((await get(await token({ exp: seconds() - 65 }))).status, 401);
 });
 
+test('hosted owner listener does not expose the local-only MCP route', async (t) => {
+  const { server } = await fixture(t);
+  const assertion = await token();
+  const response = await http(server, '/api/dashboard/v1/metric-runs/site-health-local-mcp-v1?tool=list_project_readiness', { assertion });
+  assert.equal(response.status, 404);
+});
+
 test('Access key-fetch outages return a generic availability failure while invalid tokens stay unauthorized', async (t) => {
   for (const failure of [Object.assign(new Error('private timeout detail'), { code: 'ERR_JWKS_TIMEOUT' }), new TypeError('private network detail')]) {
     const { server } = await fixture(t, { keyResolver: async () => { throw failure; } });

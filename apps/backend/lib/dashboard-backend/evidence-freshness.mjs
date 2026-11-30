@@ -161,7 +161,17 @@ export function buildEvidenceEnvelope({
 }) {
   const policy = EVIDENCE_POLICIES[family];
   if (!policy) throw new Error(`unknown evidence family: ${family}`);
-  const validRows = rows.filter(row => Number.isFinite(Date.parse(row?.observedAt ?? '')) && Date.parse(row.observedAt) <= Date.parse(now) + 5 * 60_000);
+  const validRows = rows.filter(row => {
+    if (typeof row?.observedAt !== 'string') return false;
+    const observed = Date.parse(row.observedAt);
+    const current = Date.parse(now);
+    if (!Number.isFinite(observed) || !Number.isFinite(current) || observed > current + 5 * 60_000) return false;
+    if (family !== 'drank') return true;
+    const signal = row.signal;
+    return ['fresh', 'stale'].includes(row.status)
+      && typeof signal?.value === 'number' && Number.isFinite(signal.value) && signal.value >= 0 && signal.value <= 100
+      && typeof signal.observedAt === 'string' && Date.parse(signal.observedAt) === observed;
+  });
   const observedAt = latestTimestamp(validRows.map((row) => row.observedAt));
   const lastSuccessAt = latestTimestamp([receipt?.lastSuccessAt, observedAt]);
   const lastAttemptAt = timestamp(receipt?.lastAttemptAt);

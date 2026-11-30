@@ -141,6 +141,29 @@ The service binds to `127.0.0.1:4187`. The web app proxies it under
 unless an owner token or the trusted local loopback boundary is configured.
 The service has no public-host, Cloudflare Tunnel, or Cloudflare Access mode.
 
+## Local MCP
+
+The read-only stdio adapter can be launched from the repository root with
+`pnpm --silent mcp:local`. It lists or looks up readiness summaries, project
+collections, and domain outcomes. It connects directly to `127.0.0.1:4187`
+using Node's HTTP client, with no proxy or credential handling. The adapter
+projects explicit fields and bounds result pages, history, request frames, and
+response bytes; owner notes, detailed evidence, paths, and provenance are
+omitted.
+
+Each tool uses one versioned GET at
+`/v1/metric-runs/site-health-local-mcp-v1`. The backend handles this reserved
+entry through the existing early metric-run route, before ordinary GET
+projection rebuilds. It is enabled only for loopback-bound local listeners and
+requires both a loopback Host and a loopback TCP peer; hosted listeners disable
+the route even for authenticated owners. It returns compact, filtered
+results with the `site-health.local-mcp.v1` and non-persisting capability
+headers. An older backend handles the reserved path as an unknown metric run
+and returns 404 before rebuilding projections; the adapter does not retry an
+ordinary readiness route. Readiness, collections, and domain outcomes are
+filtered and bounded before the response is serialized. Restart the local
+backend after updating Site Health to use the new versioned route.
+
 Collectors retain bounded scalar summaries and public provider pointers. They
 do not copy credentials, raw provider responses, prompts, transcripts, private
 payloads, or feedback submissions. The one deliberate exception is the private brand-evidence

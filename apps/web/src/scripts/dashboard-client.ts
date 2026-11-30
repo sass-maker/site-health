@@ -708,13 +708,13 @@ async function renderDomains() {
     element("div", { class: "evidence-project-links" }, (row.projects ?? []).map((project: JsonRecord) => element("a", { href: projectHref(project.id) }, [project.name ?? project.id]))),
   ]));
   updateOutcomeTime(payload);
-  updateCoverage("domains", payload, ["not-collected", "not-measured", "unknown"]);
+  updateCoverage("domains", payload, ["not-collected", "not-measured", "unknown", "invalid"], "not measured or invalid");
 }
 
 // Coverage is the number the whole task exists to make visible: how many surfaces carry a
 // measurement versus how many were never collected. It is stated per section rather than left
 // to be inferred from a list of rows.
-function updateCoverage(slot: string, payload: JsonRecord, missingStates: string[]) {
+function updateCoverage(slot: string, payload: JsonRecord, missingStates: string[], missingLabel = "not collected") {
   const count = document.querySelector<HTMLElement>(`[data-dashboard-count="${slot}"]`);
   const note = document.querySelector<HTMLElement>(`[data-dashboard-coverage="${slot}"]`);
   if (payload.unavailable) {
@@ -727,7 +727,7 @@ function updateCoverage(slot: string, payload: JsonRecord, missingStates: string
   if (count) count.textContent = String(rows.length - missing.length);
   if (note) {
     note.textContent = missing.length
-      ? `${rows.length - missing.length} of ${rows.length} measured · ${missing.length} not collected`
+      ? `${rows.length - missing.length} of ${rows.length} measured · ${missing.length} ${missingLabel}`
       : `${rows.length} of ${rows.length} measured`;
   }
 }

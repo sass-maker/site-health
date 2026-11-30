@@ -7,6 +7,7 @@
     "dev": "pnpm --dir apps/web dev",
     "dashboard": "node scripts/start-owner.mjs",
     "backend": "node apps/backend/scripts/server.mjs serve",
+    "mcp:local": "node apps/backend/scripts/mcp-local.mjs",
     "clarity": "node apps/backend/scripts/clarity-collect.mjs",
     "clarity:refresh": "node apps/backend/scripts/clarity-collect.mjs fetch-all --days 3",
     "clarity:table": "node apps/backend/scripts/clarity-collect.mjs status-all --format markdown",

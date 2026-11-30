@@ -55,7 +55,7 @@ test('failed refresh never advances successful evidence freshness', () => {
     assert.equal(receipt.failure.message.includes('/Users/'), false);
     const envelope = buildEvidenceEnvelope({
       family: 'drank',
-      rows: [{ observedAt: '2026-08-17T00:00:00.000Z' }],
+      rows: [{ status: 'stale', observedAt: '2026-08-17T00:00:00.000Z', signal: { value: 42, observedAt: '2026-08-17T00:00:00.000Z' } }],
       receipt,
       now: '2026-08-21T12:00:00.000Z',
     });
@@ -127,13 +127,13 @@ test('a current observation is fresh without requiring a refresh receipt', () =>
   assert.equal(envelope.lastSuccessAt, '2026-08-21T08:00:00.000Z');
 });
 
-test('successful refresh cannot make stale or missing observations fresh', () => {
+test('successful refresh cannot make stale or missing Drank measurements fresh', () => {
   const receipt = {
     state: 'succeeded',
     lastAttemptAt: '2026-09-11T01:18:00.000Z',
     lastSuccessAt: '2026-09-11T01:19:00.000Z',
   };
-  for (const rows of [[], [{ observedAt: '2026-08-17T04:52:48.950Z' }]]) {
+  for (const rows of [[], [{ status: 'stale', observedAt: '2026-08-17T04:52:48.950Z', signal: { value: 42, observedAt: '2026-08-17T04:52:48.950Z' } }]]) {
     const envelope = buildEvidenceEnvelope({
       family: 'drank', rows, receipt, now: '2026-09-11T02:00:00.000Z',
     });
@@ -144,7 +144,7 @@ test('successful refresh cannot make stale or missing observations fresh', () =>
   }
   const measured = buildEvidenceEnvelope({
     family: 'drank',
-    rows: [{ observedAt: '2026-09-11T01:18:30.000Z' }],
+    rows: [{ status: 'fresh', observedAt: '2026-09-11T01:18:30.000Z', signal: { value: 42, observedAt: '2026-09-11T01:18:30.000Z' } }],
     receipt,
     now: '2026-09-11T02:00:00.000Z',
   });

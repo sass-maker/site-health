@@ -1,6 +1,7 @@
 import { PERFORMANCE_TARGET } from './dashboard-backend/performance-policy.mjs';
 import { psiArtifactContexts } from './dashboard-backend/psi-artifact-context.mjs';
-import { observationFreshness, CLOCK_TOLERANCE_MS } from './dashboard-backend/measurement-contract.mjs';
+import { observationFreshness, CLOCK_TOLERANCE_MS, selectDomainRatingSamples } from './dashboard-backend/measurement-contract.mjs';
+import { EVIDENCE_POLICIES } from './dashboard-backend/evidence-freshness.mjs';
 import { coverageTargets, readIndexCoverage, summarizeIndexCoverage } from './search-index-coverage.mjs';
 import { indexFollowupSummary } from './search-index-followups.mjs';
 import { execFileSync } from 'node:child_process';
@@ -84,7 +85,9 @@ function signal(label, value, observedAt, series = []) {
 function drankProjection(fleetRoot, catalog, home, now) {
   const projects = catalog.projects ?? [];
   const legacyPayload = readJson(resolve(resolveCollectorRoot(fleetRoot, 'drank', projects), 'data/fleet-dr.json'), { domains: {} });
-  const legacyRecords = new Map(Object.entries(legacyPayload.domains ?? {}).map(([domain, record]) => [
+  const legacyDomains = legacyPayload?.domains && typeof legacyPayload.domains === 'object' && !Array.isArray(legacyPayload.domains)
+    ? legacyPayload.domains : {};
+  const legacyRecords = new Map(Object.entries(legacyDomains).map(([domain, record]) => [
     registrableDomain(normalizedDomain(domain)),
     record,
   ]));
@@ -95,16 +98,26 @@ function drankProjection(fleetRoot, catalog, home, now) {
   }
   return domainStrengthRoots(projects).map((domain) => {
     const candidateNative = nativePayload?.domains[domain] ?? null;
-    const nativeRecord = candidateNative?.history?.length > 0 ? candidateNative : null;
     const legacyRecord = legacyRecords.get(domain) ?? null;
-    const record = nativeRecord ?? legacyRecord ?? {};
-    const history = [...(record.history ?? [])]
-      .filter((item) => numeric(item.ts) !== null
+    const qualifiedHistory = (record) => selectDomainRatingSamples((Array.isArray(record?.history) ? record.history : [])
+      .filter((item) => item && typeof item === 'object' && !Array.isArray(item)
+        && numeric(item.ts) !== null
         && Number.isFinite(new Date(Number(item.ts)).getTime())
         && numeric(item.dr) !== null)
-      .sort((left, right) => Number(left.ts) - Number(right.ts));
+      .map((item) => ({ observedAt: new Date(Number(item.ts)).toISOString(), value: numeric(item.dr) })), now);
+    const nativeHistory = qualifiedHistory(candidateNative);
+    const nativeRecord = nativeHistory.length ? candidateNative : null;
+    const legacyHistory = nativeRecord ? [] : qualifiedHistory(legacyRecord);
+    const archiveRecord = legacyHistory.length ? legacyRecord : null;
+    const record = nativeRecord ?? archiveRecord ?? (candidateNative?.history?.length ? candidateNative : legacyRecord) ?? {};
+    const history = nativeRecord ? nativeHistory : archiveRecord ? legacyHistory : [];
+    const rawHistory = (Array.isArray(record.history) ? record.history : [])
+      .filter((item) => item && typeof item === 'object' && !Array.isArray(item)
+        && numeric(item.ts) !== null && Number.isFinite(new Date(Number(item.ts)).getTime()) && numeric(item.dr) !== null);
     const latest = history.at(-1);
-    const observedAt = latest ? new Date(Number(latest.ts)).toISOString() : legacyPayload.lastUpdated ?? null;
+    // Archive-level metadata dates describe the file, not a domain observation.
+    // Only a qualified sample may contribute freshness or a measurement date.
+    const observedAt = latest?.observedAt ?? null;
     return {
       domain,
       provider: nativeRecord ? 'Ahrefs' : legacyRecord ? 'Drank archive' : null,
@@ -113,16 +126,13 @@ function drankProjection(fleetRoot, catalog, home, now) {
         .filter((project) => (project.domains ?? []).some((item) =>
           registrableDomain(normalizedDomain(item)) === domain))
         .map((project) => ({ projectId: project.id, name: project.name ?? project.id })),
-      status: latest ? observedState(observedAt, now, 14 * DAY_MS) : 'not-measured',
+      status: latest ? observedState(observedAt, now, EVIDENCE_POLICIES.drank.maximumAgeMs) : rawHistory.length ? 'invalid' : 'not-measured',
       observedAt,
       signal: signal(
         'Domain rating',
-        latest?.dr,
+        latest?.value,
         observedAt,
-        history.slice(-60).map((item) => ({
-          observedAt: new Date(Number(item.ts)).toISOString(),
-          value: Number(item.dr),
-        })),
+        history.slice(-60).map(({ observedAt: sampleAt, value }) => ({ observedAt: sampleAt, value })),
       ),
     };
   }).sort((left, right) => left.domain.localeCompare(right.domain));

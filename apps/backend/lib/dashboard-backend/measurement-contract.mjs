@@ -30,11 +30,40 @@ export function qualifyObservation(row, now = new Date().toISOString()) {
   const reason = state === 'invalid' ? 'Invalid value, missing/invalid observation date, or future timestamp; excluded from current measurement.'
     : state === 'stale' ? `Past the ${policy.cadence} evidence limit; historical reading only.`
     : state === 'retained' ? 'Latest refresh unavailable; historical evidence only.' : null;
+  const observedMs = Date.parse(row.observedAt ?? '');
+  const freshUntilMs = numeric && Number.isFinite(observedMs) ? observedMs + policy.maximumAgeMs : Number.NaN;
+  const freshUntil = Number.isFinite(freshUntilMs) && Number.isFinite(new Date(freshUntilMs).getTime())
+    ? new Date(freshUntilMs).toISOString() : null;
   return { ...row, value: invalidValue ? null : row.value ?? null,
     qualification: ['current', 'exempt'].includes(state) ? row.qualification : 'unknown',
     measurement: { state, cadence: policy.cadence, maximumAgeDays: policy.maximumAgeMs / DAY,
-      freshUntil: numeric && Number.isFinite(Date.parse(row.observedAt ?? '')) ? new Date(Date.parse(row.observedAt) + policy.maximumAgeMs).toISOString() : null },
+      freshUntil },
     gap: [reason, row.gap].filter(Boolean).join(' ') };
+}
+
+export function canonicalTimestamp(value) {
+  if (typeof value !== 'string') return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2}))$/u.exec(value);
+  if (!match) return null;
+  const [, year, month, day, hour, minute, second, offsetHour = '00', offsetMinute = '00'] = match;
+  const calendar = new Date(0);
+  calendar.setUTCFullYear(Number(year), Number(month) - 1, Number(day));
+  calendar.setUTCHours(0, 0, 0, 0);
+  if (calendar.getUTCFullYear() !== Number(year) || calendar.getUTCMonth() !== Number(month) - 1
+    || calendar.getUTCDate() !== Number(day) || Number(hour) > 23 || Number(minute) > 59
+    || Number(second) > 59 || Number(offsetHour) > 23 || Number(offsetMinute) > 59) return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && Number.isFinite(new Date(time).getTime()) ? new Date(time).toISOString() : null;
+}
+
+export function selectDomainRatingSamples(samples = [], now = new Date().toISOString()) {
+  return samples.map((sample) => {
+    const observedAt = canonicalTimestamp(sample?.observedAt);
+    if (!observedAt) return null;
+    const qualified = qualifyObservation({ source: 'domains', unit: 'DR /100', value: sample?.value, observedAt }, now);
+    if (!['current', 'stale'].includes(qualified.measurement.state) || qualified.value === null) return null;
+    return { observedAt, value: qualified.value, state: qualified.measurement.state };
+  }).filter(Boolean).sort((left, right) => Date.parse(left.observedAt) - Date.parse(right.observedAt));
 }
 
 export function measurementCoverage(observations) {
