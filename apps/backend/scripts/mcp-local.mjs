@@ -626,6 +626,7 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
   let outputOpen = !output.destroyed && output.writable !== false;
   const activeRequests = new Map();
   const requestTasks = new Set();
+  const parseErrorTasks = new Set();
   const outputQueue = [];
   const outputSpaceWaiters = [];
   const pendingRequests = [];
@@ -761,7 +762,13 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
           try {
             message = JSON.parse(line.toString('utf8'));
           } catch {
-            await enqueueResponse(protocolError(null, -32700, 'Parse error.'));
+            if (parseErrorTasks.size >= MAX_QUEUED_RESPONSES) {
+              stopOnOutputFailure();
+              break;
+            }
+            const task = enqueueResponse(protocolError(null, -32700, 'Parse error.'))
+              .finally(() => parseErrorTasks.delete(task));
+            parseErrorTasks.add(task);
             newline = frame.indexOf(0x0a, start);
             continue;
           }
@@ -794,7 +801,7 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
     abortRequests();
     pendingRequests.length = 0;
     activeRequests.clear();
-    await Promise.allSettled([...requestTasks]);
+    await Promise.allSettled([...requestTasks, ...parseErrorTasks]);
     settleQueuedOutput();
     if (outputWorker) await outputWorker;
     output.removeListener('error', stopOnOutputFailure);

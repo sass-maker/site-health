@@ -495,18 +495,18 @@ test('stdio drops a cancelled response while it is waiting behind stdout backpre
   while (calls < 3 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 2));
   assert.equal(calls, 3);
   await new Promise((resolve) => setTimeout(resolve, 5));
-  input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } })}\n`);
+  input.write(`bad json\n${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } })}\n`);
   const cancellationDeadline = Date.now() + 1000;
   while (Date.now() < cancellationDeadline && !signals.get(2)?.aborted) await new Promise((resolve) => setTimeout(resolve, 2));
   assert.equal(signals.get(2)?.aborted, true);
   assert.deepEqual(writtenIds, [1]);
   releaseFirst?.();
   const deadlineToDrain = Date.now() + 1000;
-  while (writtenIds.length < 2 && Date.now() < deadlineToDrain) await new Promise((resolve) => setTimeout(resolve, 2));
-  assert.deepEqual(writtenIds, [1, 3]);
+  while (writtenIds.length < 3 && Date.now() < deadlineToDrain) await new Promise((resolve) => setTimeout(resolve, 2));
+  assert.deepEqual(writtenIds, [1, 3, null]);
   input.end();
   await served;
-  assert.deepEqual(writtenIds, [1, 3]);
+  assert.deepEqual(writtenIds, [1, 3, null]);
 });
 
 test('stdio drains a burst larger than the in-flight limit without ending the session', async () => {
