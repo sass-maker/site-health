@@ -41,7 +41,7 @@ export function qualifyObservation(row, now = new Date().toISOString()) {
     gap: [reason, row.gap].filter(Boolean).join(' ') };
 }
 
-function canonicalTimestamp(value) {
+export function canonicalTimestamp(value) {
   if (typeof value !== 'string') return null;
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2}))$/u.exec(value);
   if (!match) return null;

@@ -24,7 +24,7 @@ import { createAppStoreRoutes } from '../app-store/routes.mjs';
 import { createBrandEvidenceRoutes } from '../brand-evidence/routes.mjs';
 
 import { buildReadinessProjection, readinessObservations, saveReadiness } from './readiness.mjs';
-import { selectDomainRatingSamples } from './measurement-contract.mjs';
+import { canonicalTimestamp, selectDomainRatingSamples } from './measurement-contract.mjs';
 import { readUiLibraryCoverage, uiLibraryCoverage } from './ui-library-coverage.mjs';
 import { readUiPages } from './ui-library-pages.mjs';
 
@@ -363,11 +363,12 @@ export function createDashboardHandler({
     const currentEvidence = readinessObservations(projections.projects, cachedDashboardProjection(projections, observedAt), clarity);
     return buildReadinessProjection({ ...projections, uiCoverage: readUiLibraryCoverage(), coverageProvider: uiLibraryCoverage, generatedAt: observedAt, observations: [...currentEvidence, ...readinessObservationProvider(projections.projects)] });
   };
-  const handleLocalMcpReadInternal = (url, request, response) => {
+  const handleLocalMcpReadInternal = (url, method, request, response) => {
     if (!localMcpEnabled) return json(response, 404, { error: 'route not found' });
     // This route is kept inside the pre-projection metric-run dispatch. Older
     // backends return 404 here before their ordinary reads can write checkpoints.
     if (!loopbackHostAllowed(request) || !loopbackPeerAllowed(request)) return json(response, 403, { error: 'Unknown dashboard host' });
+    if (method !== 'GET') return json(response, 405, { error: 'method not allowed' });
     if (store.supportsNonPersistingProjections !== true) return json(response, 503, { error: 'non-persisting projection reads are unavailable' });
     const args = localMcpArgs(url);
     const at = now();
@@ -458,7 +459,7 @@ export function createDashboardHandler({
           ...(abandoned ? { refreshFailureCode: ABANDONED_RUN_FAILURE.code } : {}),
           cadence: outcome.source?.cadence ?? 'weekly',
           observedAt: latestMeasurement?.observedAt ?? null,
-          refreshLastSuccessAt: typeof receipt?.lastSuccessAt === 'string' ? receipt.lastSuccessAt.slice(0, 40) : null,
+          refreshLastSuccessAt: canonicalTimestamp(receipt?.lastSuccessAt),
           resultCount: measured.length,
         },
         ...page,
@@ -468,8 +469,8 @@ export function createDashboardHandler({
     response.setHeader('x-site-health-projection-persistence', 'disabled');
     return json(response, 200, data);
   };
-  const handleLocalMcpRead = (url, request, response) => {
-    try { return handleLocalMcpReadInternal(url, request, response); }
+  const handleLocalMcpRead = (url, method, request, response) => {
+    try { return handleLocalMcpReadInternal(url, method, request, response); }
     catch (error) {
       const status = error?.statusCode === 400 ? 400 : error?.statusCode === 503 ? 503 : 500;
       const message = status === 400 ? error.message
@@ -487,11 +488,10 @@ export function createDashboardHandler({
       return json(response, 200, { ok: true, service: 'site-health-backend', database: 'available', projection: projectionState, brandEvidence: 'native-v2' });
     }
     const metricRunMatch = url.pathname.match(/^\/v1\/metric-runs\/([^/]+)$/);
-    if (metricRunMatch && decodeURIComponent(metricRunMatch[1]) === LOCAL_MCP_ROUTE_ID && method !== 'GET') {
-      return json(response, 405, { error: 'method not allowed' });
+    if (metricRunMatch && decodeURIComponent(metricRunMatch[1]) === LOCAL_MCP_ROUTE_ID) {
+      return handleLocalMcpRead(url, method, request, response);
     }
     if (method === 'GET' && metricRunMatch) {
-      if (decodeURIComponent(metricRunMatch[1]) === LOCAL_MCP_ROUTE_ID) return handleLocalMcpRead(url, request, response);
       const run = resolvedMetricRunController.get(decodeURIComponent(metricRunMatch[1]));
       if (run && run.state !== 'running' && !completedMetricRuns.has(run.runId)) {
         completedMetricRuns.add(run.runId);

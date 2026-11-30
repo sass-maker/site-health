@@ -761,7 +761,7 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
           try {
             message = JSON.parse(line.toString('utf8'));
           } catch {
-            void enqueueResponse(protocolError(null, -32700, 'Parse error.'));
+            await enqueueResponse(protocolError(null, -32700, 'Parse error.'));
             newline = frame.indexOf(0x0a, start);
             continue;
           }

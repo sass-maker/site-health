@@ -22,7 +22,7 @@ function fixtureFetch(payloadByPath, calls = []) {
   };
 }
 
-async function invokeDashboard(handler, url, host = '127.0.0.1:4187', peer = '127.0.0.1') {
+async function invokeDashboard(handler, url, host = '127.0.0.1:4187', peer = '127.0.0.1', method = 'GET') {
   const response = {
     headers: {},
     setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
@@ -32,7 +32,7 @@ async function invokeDashboard(handler, url, host = '127.0.0.1:4187', peer = '12
     },
     end(body) { this.body = body; },
   };
-  await handler({ url, method: 'GET', headers: { host }, socket: { remoteAddress: peer } }, response);
+  await handler({ url, method, headers: { host }, socket: { remoteAddress: peer } }, response);
   return response;
 }
 
@@ -455,6 +455,22 @@ test('stdio cancellation aborts only the active request and continues the sessio
   assert.deepEqual(stdout.trim().split('\n').map((line) => JSON.parse(line).id), [2]);
 });
 
+test('stdio writes parse errors through backpressure before closing at EOF', async () => {
+  const input = new PassThrough();
+  const messages = [];
+  const output = new Writable({
+    highWaterMark: 1,
+    write(chunk, _encoding, callback) {
+      messages.push(JSON.parse(chunk.toString()));
+      setImmediate(callback);
+    },
+  });
+  const served = runStdio({ input, output });
+  input.end('bad json\nmore bad json\n');
+  await served;
+  assert.deepEqual(messages.map((message) => [message.id, message.error.code]), [[null, -32700], [null, -32700]]);
+});
+
 test('stdio drops a cancelled response while it is waiting behind stdout backpressure', async () => {
   const input = new PassThrough();
   let releaseFirst;
@@ -693,6 +709,9 @@ test('domain freshness, observation time, and counts use the same valid measured
   t.after(() => store.close());
   const at = new Date().toISOString();
   const future = new Date(Date.now() + 10 * 60_000).toISOString();
+  store.setMetadata('evidence-refresh:drank:portfolio', {
+    state: 'succeeded', lastSuccessAt: '2026-02-31T00:00:00.000Z',
+  });
   const handler = createDashboardHandler({
     store,
     now: () => at,
@@ -728,6 +747,7 @@ test('domain freshness, observation time, and counts use the same valid measured
   const measured = await invokeTool('measured.example');
   assert.equal(measured.result.structuredContent.sourceStatus.state, 'fresh');
   assert.equal(measured.result.structuredContent.sourceStatus.observedAt, at);
+  assert.equal(measured.result.structuredContent.sourceStatus.refreshLastSuccessAt, null);
   assert.equal(measured.result.structuredContent.sourceStatus.resultCount, 1);
 });
 
@@ -799,6 +819,10 @@ test('local MCP requires both loopback Host and loopback socket peer', async (t)
   const before = projections;
   const remote = await invokeDashboard(handler, `${MCP_ROUTE}?tool=list_project_readiness`, '127.0.0.1:4187', '192.168.1.20');
   assert.equal(remote.status, 403);
+  const remoteMutation = await invokeDashboard(handler, MCP_ROUTE, '127.0.0.1:4187', '192.168.1.20', 'POST');
+  assert.equal(remoteMutation.status, 403);
+  const localMutation = await invokeDashboard(handler, MCP_ROUTE, '127.0.0.1:4187', '127.0.0.1', 'POST');
+  assert.equal(localMutation.status, 405);
   assert.equal(projections, before);
   assert.equal(localMcpBindingAllowed('127.0.0.1'), true);
   assert.equal(localMcpBindingAllowed('127.0.0.2'), true);
@@ -810,6 +834,8 @@ test('local MCP requires both loopback Host and loopback socket peer', async (t)
   });
   const disabled = await invokeDashboard(publicBoundHandler, `${MCP_ROUTE}?tool=list_project_readiness`);
   assert.equal(disabled.status, 404);
+  const disabledMutation = await invokeDashboard(publicBoundHandler, MCP_ROUTE, '127.0.0.1:4187', '127.0.0.1', 'POST');
+  assert.equal(disabledMutation.status, 404);
 });
 
 test('legacy non-persisting header no longer changes ordinary readiness response semantics', async (t) => {
