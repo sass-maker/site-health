@@ -762,13 +762,12 @@ export async function runStdio({ input = process.stdin, output = process.stdout,
           try {
             message = JSON.parse(line.toString('utf8'));
           } catch {
-            if (parseErrorTasks.size >= MAX_QUEUED_RESPONSES) {
-              stopOnOutputFailure();
-              break;
+            // Excess malformed frames must not block valid requests or cancellation.
+            if (parseErrorTasks.size < MAX_QUEUED_RESPONSES) {
+              const task = enqueueResponse(protocolError(null, -32700, 'Parse error.'))
+                .finally(() => parseErrorTasks.delete(task));
+              parseErrorTasks.add(task);
             }
-            const task = enqueueResponse(protocolError(null, -32700, 'Parse error.'))
-              .finally(() => parseErrorTasks.delete(task));
-            parseErrorTasks.add(task);
             newline = frame.indexOf(0x0a, start);
             continue;
           }
