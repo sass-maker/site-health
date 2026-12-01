@@ -140,3 +140,40 @@ test('automatic internal reports preserve devices/users and survive a later brow
   assert.equal(readUsageEvidence(newPath).records['site-health'].count, null);
   assert.equal(readUsageEvidence(newPath).records['site-health'].source, 'site-health.local-interactions');
 });
+
+test('Fleet Mail workflow counts stay local proxies after a browser report refresh', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'fleet-mail-usage-source-')), 'usage.json');
+  const project = { id: 'domain-inbox', name: 'Fleet Mail', lifecycle: { status: 'active' } };
+  const bundle = {
+    kind: 'portfolio-usage',
+    schemaVersion: 1,
+    usage: {
+      updatedAt: now,
+      records: {
+        'domain-inbox': {
+          checkedAt: now,
+          windowStart: '2026-09-30T10:00:00Z',
+          windowEnd: now,
+          tracking: 'partial',
+          proxy: { count: 1, unit: 'browsers', precision: 'lower_bound' },
+          core: { count: null, qualified: false },
+          events: [{ name: 'domain-inbox.message-open', count: 2 }, { name: 'domain-inbox.mail-filter', count: 1 }],
+          evidence: [{ source: 'domain-inbox.local-workflows' }],
+          limitations: 'One local browser profile. Fixed workflow interaction counts are lower bounds.',
+        },
+      },
+    },
+  };
+  const local = importUsageExport(bundle, [project]);
+  writeUsageEvidence(local, path);
+  const next = '2026-10-30T11:00:00Z';
+  const browser = { source: 'app-health.browser-report', status: 'available', count: 0, unit: 'browsers', observedAt: next, actionEvents: 0 };
+  writeUsageEvidence({ observedAt: next, records: { 'domain-inbox': browser } }, path);
+
+  const rows = usageObservations([project], readUsageEvidence(path)).map(row => qualifyObservation(row, next));
+  assert.deepEqual(rows.map(row => [row.id, row.source, row.value, row.qualification]), [
+    ['monthly-local-proxy', 'domain-inbox.local-workflows', 1, 'proxy'],
+    ['high-intent-events', 'domain-inbox.local-workflows', 3, 'proxy'],
+  ]);
+  assert.match(rows[1].gap, /lower bounds/);
+});
