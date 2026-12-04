@@ -121,18 +121,18 @@ post.
       job on representative data. Compare equivalent outputs and count the
       operations that drive cost. Keep a repeatable regression test in the
       product's existing CI for any known expensive failure.
-      - For an asset-only page, check its HTML and dependent assets with a
-        browser and a crawler. Both should load with zero application Worker
-        invocations or telemetry writes.
-      - Where the edge already counts successful reads, verify success emits
-        zero per-visit receipts while failures and intended user events remain visible.
-      - For database and scheduled work, measure rows scanned and written,
-        including index writes. Exercise a retry and an empty or unchanged run
-        where relevant. Size batches, retry limits and retention for the
-        available **account-wide** allowance.
-      - Check Worker CPU and request counts separately. After a material
-        release, use the existing account meter to check a comparable traffic
-        window and a complete scheduled cycle before claiming bill savings.
+  - For an asset-only page, check its HTML and dependent assets with a
+    browser and a crawler. Both should load with zero application Worker
+    invocations or telemetry writes.
+  - Where the edge already counts successful reads, verify success emits
+    zero per-visit receipts while failures and intended user events remain visible.
+  - For database and scheduled work, measure rows scanned and written,
+    including index writes. Exercise a retry and an empty or unchanged run
+    where relevant. Size batches, retry limits and retention for the
+    available **account-wide** allowance.
+  - Check Worker CPU and request counts separately. After a material
+    release, use the existing account meter to check a comparable traffic
+    window and a complete scheduled cycle before claiming bill savings.
 - [ ] Every advertised app, CLI, API or MCP path: setup, one useful job and
       one recovery case verified in the shipped version.
 - [ ] Content and data stay correct: exercises match answer keys, links work,
